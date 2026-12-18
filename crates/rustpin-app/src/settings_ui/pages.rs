@@ -32,8 +32,9 @@ use super::{
     ActiveHotkeys, ControlId, DropdownId, HitItem, HotkeyTarget, InputId, PathField, SettingsTab,
     AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
     ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS,
-    PIN_DBLCLK_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
-    UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
+    PIN_DBLCLK_OPTIONS, PP_OCR_MODEL_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS,
+    UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS,
+    WATERMARK_OPACITY_OPTIONS,
 };
 
 /// 供分页绘制只读访问的运行时状态视图（解耦对 `SettingsState` 内部可变字段的借用冲突）。
@@ -49,6 +50,7 @@ pub(super) struct TabView<'a> {
     pub update_available: Option<&'a str>,
     pub download_progress: Option<crate::updater::DownloadProgress>,
     pub update_status: Option<&'a (bool, String, Option<String>)>,
+    pub pp_ocr_status: Option<&'a str>,
 }
 
 /// 分发绘制当前激活的设置分页，返回内容区底部的逻辑 Y 坐标（用于计算滚动高度）。
@@ -571,6 +573,18 @@ fn ocr_path_actions(field: PathField, is_folder: bool, has_value: bool) -> Vec<P
             width_dp: 56.0,
         });
     }
+    if matches!(field, PathField::PpOcrModels) {
+        actions.insert(
+            0,
+            PathAction {
+                label: "下载模型",
+                id: ControlId::DownloadPpOcr,
+                variant: ButtonVariant::Primary,
+                disabled: false,
+                width_dp: 76.0,
+            },
+        );
+    }
     actions
 }
 
@@ -753,7 +767,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
             cy + c2_h
         }
         "pp_ocr" => {
-            let c2_h = pt.card_pad_y * 2 + path_h * 2;
+            let c2_h = pt.card_pad_y * 2 + pt.row_h + path_h + (22.0 * s).round() as i32;
             draw_panel_card(
                 ctx.surface,
                 PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, c2_h as u32),
@@ -761,20 +775,23 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
             );
             let mut r2 = cy + pt.card_pad_y;
 
-            let worker_actions = ocr_path_actions(
-                PathField::PpOcrWorker,
-                false,
-                !cfg.pp_ocr_worker.trim().is_empty(),
-            );
-            r2 += ctx.path_preview_row(
-                r2,
-                "推理子进程路径",
-                PathKind::File,
-                &cfg.pp_ocr_worker,
-                "未设置",
-                &worker_actions,
-                true,
-            );
+            let model_label = PP_OCR_MODEL_OPTIONS
+                .iter()
+                .find(|(key, _)| *key == cfg.pp_ocr_model_size)
+                .map(|(_, label)| *label)
+                .unwrap_or("轻量（Small）");
+            ctx.dropdown_row(r2, "模型规格", model_label, DropdownId::PpOcrModel, true);
+            r2 += pt.row_h;
+            ctx.texts.push(TextRun {
+                x: ctx.inner_x(),
+                y: r2 - (6.0 * s).round() as i32,
+                width: (ctx.content_w - pt.card_pad_x * 2).max(120),
+                height: (20.0 * s).round() as i32,
+                text: "ModelScope 优先 · PP-OCRv6 · 可检查模型更新".into(),
+                style: TextStyle::UiCaption,
+                align: TextAlign::Left,
+                color: TEXT_HINT,
+            });
 
             let models_actions = ocr_path_actions(
                 PathField::PpOcrModels,
@@ -783,13 +800,26 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
             );
             ctx.path_preview_row(
                 r2,
-                "模型目录路径",
+                "模型目录",
                 PathKind::Folder,
                 &cfg.pp_ocr_models,
-                "未设置",
+                "未下载",
                 &models_actions,
                 false,
             );
+            r2 += path_h;
+            ctx.texts.push(TextRun {
+                x: ctx.inner_x(),
+                y: r2 - (4.0 * s).round() as i32,
+                width: (ctx.content_w - pt.card_pad_x * 2).max(120),
+                height: (20.0 * s).round() as i32,
+                text: view.pp_ocr_status.map(str::to_owned).unwrap_or_else(|| {
+                    "首次识别时加载模型；目录需包含 det.onnx、rec.onnx 和字典文件".into()
+                }),
+                style: TextStyle::UiCaption,
+                align: TextAlign::Left,
+                color: TEXT_HINT,
+            });
             cy + c2_h
         }
         "ai" => {

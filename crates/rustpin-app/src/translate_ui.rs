@@ -20,13 +20,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GWLP_USERDATA, HTCLIENT, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SIZE, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE, WS_VSCROLL,
+    GetWindowLongPtrW, KillTimer, MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HTCLIENT, MINMAXINFO, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+    WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::floating_ui::{
@@ -43,6 +43,7 @@ use crate::theme::{
 
 const WM_OCR_DONE: u32 = WM_USER + 41;
 const WM_TRANS_READY: u32 = WM_USER + 42;
+const TIMER_OCR_LOADING: usize = 0x4201;
 
 static REGISTER_CLASS: Once = Once::new();
 static ACTIVE_TRANSLATE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -99,6 +100,7 @@ struct TranslateWinState {
     provider: String,
     ocr_loading: bool,
     trans_loading: bool,
+    loading_frame: u8,
     ocr_error: Option<String>,
     lines: Vec<OcrLine>,
     words: Vec<SelectableWord>,
@@ -418,6 +420,7 @@ pub fn spawn_translate_window(
         provider: String::new(),
         ocr_loading: true,
         trans_loading: false,
+        loading_frame: 0,
         ocr_error: None,
         lines: Vec::new(),
         words: Vec::new(),
@@ -442,6 +445,7 @@ pub fn spawn_translate_window(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         ACTIVE_TRANSLATE_COUNT.fetch_add(1, Ordering::Relaxed);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetTimer(hwnd, TIMER_OCR_LOADING, 120, None);
         let _ = InvalidateRect(hwnd, None, false);
     }
 
@@ -490,6 +494,9 @@ fn trigger_translation_if_needed(hwnd: HWND, st: &mut TranslateWinState) {
         return;
     }
     st.trans_loading = true;
+    unsafe {
+        let _ = SetTimer(hwnd, TIMER_OCR_LOADING, 120, None);
+    }
     unsafe {
         let _ = SetWindowTextW(st.trans_edit, w!("正在翻译..."));
     }
@@ -921,7 +928,21 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
             });
         } else {
             let (status, color) = if st.ocr_loading {
-                ("正在识别图中文字...".to_string(), TEXT_HINT)
+                (
+                    format!(
+                        "正在识别图中文字{}",
+                        "·".repeat((st.loading_frame % 4 + 1) as usize)
+                    ),
+                    TEXT_HINT,
+                )
+            } else if st.trans_loading {
+                (
+                    format!(
+                        "正在翻译{}",
+                        "·".repeat((st.loading_frame % 4 + 1) as usize)
+                    ),
+                    TEXT_HINT,
+                )
             } else if let Some(err) = &st.ocr_error {
                 (format!("识别失败：{err}"), DANGER)
             } else if st.lines.is_empty() {
@@ -997,6 +1018,9 @@ unsafe extern "system" fn translate_wnd_proc(
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     st.ocr_loading = false;
+                    if !st.trans_loading {
+                        let _ = KillTimer(hwnd, TIMER_OCR_LOADING);
+                    }
                     st.provider = payload.provider;
                     let title = HSTRING::from(format!("RustPin 文字识别与翻译 · {}", st.provider));
                     let _ = SetWindowTextW(hwnd, &title);
@@ -1057,6 +1081,9 @@ unsafe extern "system" fn translate_wnd_proc(
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     st.trans_loading = false;
+                    if !st.ocr_loading {
+                        let _ = KillTimer(hwnd, TIMER_OCR_LOADING);
+                    }
                     st.full_translated = tp.full_translated;
                     st.line_translations = tp.line_translations;
                     let _ =
@@ -1073,6 +1100,18 @@ unsafe extern "system" fn translate_wnd_proc(
                 render_translate_win(&mut *ptr, hdc);
             }
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_OCR_LOADING => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.ocr_loading || st.trans_loading {
+                    st.loading_frame = st.loading_frame.wrapping_add(1);
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_OCR_LOADING);
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

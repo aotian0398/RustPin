@@ -11,7 +11,7 @@ use thiserror::Error;
 
 pub use ai_ocr::{AiApiProtocol, AiVisionOcrConfig, AiVisionOcrEngine};
 pub use local_ocr::{detect_local_ocr_paths, DetectedLocalOcr, LocalOcrConfig, LocalOcrEngine};
-pub use pp_ocr::{PpOcrConfig, PpOcrEngine};
+pub use pp_ocr::{model_download_urls, model_file_names, PpOcrConfig, PpOcrEngine};
 pub use qr::{decode_qr_bgra, is_safe_http_url, QrDetection};
 pub use translate::{
     auto_target_lang, ocr_and_translate, AiTranslator, AiTranslatorConfig, FreeWebTranslator,
@@ -70,7 +70,7 @@ pub enum OcrProviderKind {
     LocalOcr,
     /// Windows 10/11 系统原生离线 OCR（零体积增量）
     WindowsNative,
-    /// PP-OCRv4 离线模型引擎（按需下载独立模型/子进程）
+    /// PP-OCR 离线模型引擎（按需下载独立模型/子进程）
     PpOcr,
     /// 多模态 AI 视觉模型 OCR（支持 OpenAI 兼容接口）
     AiVision,

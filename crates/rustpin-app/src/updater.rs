@@ -962,6 +962,76 @@ fn download_to_file(
     Ok(hasher.finalize_hex())
 }
 
+/// 通过现有 WinHTTP 通道流式下载模型文件，并把进度回传给设置中心。
+///
+/// 模型下载不要求可执行文件签名，但仍限制单文件大小，并由调用方在完成后执行
+/// SHA-256 或文件结构校验，再将临时文件原子改名到最终路径。
+pub fn download_url_to_file(
+    url: &str,
+    dest: &Path,
+    max_size: u64,
+    progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<(), String> {
+    let (host, port, path) = parse_https_url(url).ok_or("非法的模型下载地址")?;
+    let opened = open_request(&host, port, &path, None, true, 30_000)?;
+    match opened.status {
+        200 => {}
+        404 => return Err("ModelScope 文件不存在".into()),
+        code => return Err(format!("模型下载失败 HTTP {code}")),
+    }
+    let total = unsafe { query_header_string(opened.req.0, WINHTTP_QUERY_CONTENT_LENGTH) }
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    if total.is_some_and(|n| n > max_size) {
+        return Err("模型文件体积超过限制".into());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建模型目录失败：{e}"))?;
+    }
+    let mut file = File::create(dest).map_err(|e| format!("创建模型临时文件失败：{e}"))?;
+    let mut received = 0u64;
+    let mut buf = vec![0u8; 128 * 1024];
+    progress(DownloadProgress { received, total });
+    loop {
+        let mut avail = 0u32;
+        unsafe {
+            WinHttpQueryDataAvailable(opened.req.0, &mut avail)
+                .map_err(|_| "模型下载中断".to_string())?;
+        }
+        if avail == 0 {
+            break;
+        }
+        let want = (avail as usize).min(buf.len());
+        let mut read = 0u32;
+        unsafe {
+            WinHttpReadData(
+                opened.req.0,
+                buf.as_mut_ptr() as *mut c_void,
+                want as u32,
+                &mut read,
+            )
+            .map_err(|_| "模型下载中断".to_string())?;
+        }
+        if read == 0 {
+            break;
+        }
+        received = received.saturating_add(read as u64);
+        if received > max_size {
+            return Err("模型文件体积超过限制".into());
+        }
+        file.write_all(&buf[..read as usize])
+            .map_err(|e| format!("写入模型文件失败：{e}"))?;
+        progress(DownloadProgress { received, total });
+    }
+    file.flush()
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("保存模型文件失败：{e}"))?;
+    if total.is_some_and(|n| n != received) {
+        return Err(format!("模型下载不完整（{received}/{:?} 字节）", total));
+    }
+    Ok(())
+}
+
 unsafe fn query_header_string(req: *mut c_void, info_level: u32) -> Option<String> {
     let mut byte_len: u32 = 0;
     let _ = WinHttpQueryHeaders(

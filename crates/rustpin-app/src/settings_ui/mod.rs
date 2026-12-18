@@ -93,6 +93,14 @@ enum UpdateEvent {
     Installed(Result<(), String>),
 }
 
+enum PpOcrEvent {
+    Progress {
+        name: String,
+        progress: DownloadProgress,
+    },
+    Finished(Result<String, String>),
+}
+
 pub(super) const AI_PROTOCOL_OPTIONS: [(&str, &str); 3] = [
     ("openai", "OpenAI 兼容协议（/chat/completions）"),
     ("ollama", "Ollama 原生协议（/api/chat）"),
@@ -167,9 +175,11 @@ pub(super) const WATERMARK_OPACITY_OPTIONS: [(u8, &str); 4] = [
 pub(super) const OCR_OPTIONS: [(&str, &str); 4] = [
     ("local", "本地 OCR（默认）"),
     ("windows", "Windows 原生 OCR"),
-    ("pp_ocr", "PP-OCR 离线引擎"),
+    ("pp_ocr", "PP-OCR"),
     ("ai", "AI 多模态 OCR"),
 ];
+pub(super) const PP_OCR_MODEL_OPTIONS: [(&str, &str); 2] =
+    [("small", "轻量（Small）"), ("medium", "完整（Medium）")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeKind {
@@ -230,6 +240,7 @@ pub(super) enum DropdownId {
     WatermarkAngle,
     WatermarkOpacity,
     OcrEngine,
+    PpOcrModel,
     AiProtocol,
 }
 
@@ -248,7 +259,6 @@ pub(super) enum PathField {
     LocalOcrBridge,
     LocalOcrExe,
     LocalOcrDir,
-    PpOcrWorker,
     PpOcrModels,
 }
 
@@ -309,6 +319,7 @@ pub(super) enum ControlId {
     AutoDetectLocalOcr,
     TestAiOcr,
     CheckUpdate,
+    DownloadPpOcr,
     ScrollbarTrack,
     ScrollbarThumb,
 }
@@ -329,7 +340,6 @@ fn path_field_mut(cfg: &mut AppConfig, field: PathField) -> &mut String {
         PathField::LocalOcrBridge => &mut cfg.local_ocr_bridge,
         PathField::LocalOcrExe => &mut cfg.local_ocr_exe,
         PathField::LocalOcrDir => &mut cfg.local_ocr_dir,
-        PathField::PpOcrWorker => &mut cfg.pp_ocr_worker,
         PathField::PpOcrModels => &mut cfg.pp_ocr_models,
     }
 }
@@ -399,6 +409,9 @@ struct SettingsState {
     update_installing: bool,
     download_progress: Option<DownloadProgress>,
     update_events: Option<Receiver<UpdateEvent>>,
+    pp_ocr_downloading: bool,
+    pp_ocr_status: Option<String>,
+    pp_ocr_events: Option<Receiver<PpOcrEvent>>,
     hits: Vec<HitItem>,
     on_saved: Box<dyn Fn(AppConfig) -> (ActiveHotkeys, Option<String>)>,
 }
@@ -703,6 +716,9 @@ fn open_settings_window_inner(
             update_installing: false,
             download_progress: None,
             update_events: None,
+            pp_ocr_downloading: false,
+            pp_ocr_status: None,
+            pp_ocr_events: None,
             hits: Vec::with_capacity(36),
             on_saved: Box::new(on_saved),
         });
@@ -797,6 +813,90 @@ fn start_check_or_install_update(hwnd: HWND, st: &mut SettingsState) {
     std::thread::spawn(move || {
         let check = check_latest_release(pref);
         let _ = tx.send(UpdateEvent::Checked(check));
+    });
+}
+
+fn start_pp_ocr_download(hwnd: HWND, st: &mut SettingsState) {
+    if st.pp_ocr_downloading {
+        return;
+    }
+    let size = if st.config.pp_ocr_model_size == "medium" {
+        "medium".to_string()
+    } else {
+        "small".to_string()
+    };
+    let configured_dir = PathBuf::from(st.config.pp_ocr_models.trim());
+    let should_use_default = st.config.pp_ocr_models.trim().is_empty()
+        || configured_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "small" | "medium"));
+    let model_dir = if should_use_default {
+        AppConfig::default_app_data_dir()
+            .join("models")
+            .join("ppocr")
+            .join("v6")
+            .join(&size)
+    } else {
+        configured_dir
+    };
+    st.config.pp_ocr_models = model_dir.to_string_lossy().into_owned();
+    persist_config(st, "PP-OCR 模型目录已设置", false);
+    st.pp_ocr_downloading = true;
+    st.pp_ocr_status = Some(format!("正在下载 PP-OCR {} 模型…", size));
+    let (tx, rx) = mpsc::channel();
+    st.pp_ocr_events = Some(rx);
+    unsafe {
+        let _ = SetTimer(hwnd, TIMER_UPDATE, 150, None);
+    }
+    std::thread::spawn(move || {
+        let result = (|| {
+            let parent = model_dir
+                .parent()
+                .ok_or_else(|| "模型目录没有有效的父目录".to_string())?
+                .to_path_buf();
+            std::fs::create_dir_all(&parent).map_err(|e| format!("创建模型目录失败：{e}"))?;
+            let stage = parent.join(format!(".ppocr-{}-download", std::process::id()));
+            if stage.exists() {
+                let _ = std::fs::remove_dir_all(&stage);
+            }
+            std::fs::create_dir_all(&stage).map_err(|e| format!("创建临时目录失败：{e}"))?;
+            for (name, url) in rustpin_ocr::model_download_urls(&size) {
+                let temp = stage.join(format!("{name}.part"));
+                let _ = tx.send(PpOcrEvent::Progress {
+                    name: name.to_string(),
+                    progress: DownloadProgress {
+                        received: 0,
+                        total: None,
+                    },
+                });
+                crate::updater::download_url_to_file(
+                    &url,
+                    &temp,
+                    512 * 1024 * 1024,
+                    &mut |progress| {
+                        let _ = tx.send(PpOcrEvent::Progress {
+                            name: name.to_string(),
+                            progress,
+                        });
+                    },
+                )?;
+                let final_name = stage.join(name);
+                std::fs::rename(&temp, &final_name)
+                    .map_err(|e| format!("保存模型文件 {name} 失败：{e}"))?;
+            }
+            let backup = parent.join(format!(".ppocr-{}-old", std::process::id()));
+            if backup.exists() {
+                let _ = std::fs::remove_dir_all(&backup);
+            }
+            if model_dir.exists() {
+                std::fs::rename(&model_dir, &backup).map_err(|e| format!("替换旧模型失败：{e}"))?;
+            }
+            std::fs::rename(&stage, &model_dir).map_err(|e| format!("安装新模型失败：{e}"))?;
+            let _ = std::fs::remove_dir_all(&backup);
+            Ok(model_dir.to_string_lossy().into_owned())
+        })();
+        let _ = tx.send(PpOcrEvent::Finished(result));
     });
 }
 
@@ -992,6 +1092,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             update_available: st.update_available.as_ref().map(|(tag, _)| tag.as_str()),
             download_progress: st.download_progress,
             update_status: st.update_status.as_ref(),
+            pp_ocr_status: st.pp_ocr_status.as_deref(),
         };
         let cy = {
             let mut ctx = PageCtx {
@@ -1441,6 +1542,10 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             st.config.ocr_fallback_windows = !st.config.ocr_fallback_windows;
                             persist_config(st, "设置已自动保存", false);
+                        }
+                        Some((ControlId::DownloadPpOcr, _)) => {
+                            st.open_dropdown = None;
+                            start_pp_ocr_download(hwnd, st);
                         }
                         Some((ControlId::ToggleAiKeyVisibility, _)) => {
                             st.open_dropdown = None;
@@ -1900,6 +2005,7 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
     SETTINGS_WIN.with(|slot| {
         if let Some(st) = slot.borrow_mut().as_mut() {
             let mut finished = false;
+            let mut pp_finished = false;
             if let Some(rx) = &st.update_events {
                 for event in rx.try_iter() {
                     match event {
@@ -1981,10 +2087,45 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
                     }
                 }
             }
+            if let Some(rx) = &st.pp_ocr_events {
+                for event in rx.try_iter() {
+                    match event {
+                        PpOcrEvent::Progress { name, progress } => {
+                            let label = match progress.total {
+                                Some(total) => format!(
+                                    "正在下载 {name}：{}%",
+                                    (progress.received.saturating_mul(100) / total.max(1)).min(100)
+                                ),
+                                None => format!(
+                                    "正在下载 {name}：{} MB",
+                                    progress.received / (1024 * 1024)
+                                ),
+                            };
+                            st.pp_ocr_status = Some(label);
+                        }
+                        PpOcrEvent::Finished(Ok(path)) => {
+                            st.pp_ocr_downloading = false;
+                            st.pp_ocr_status = Some(format!("模型已安装：{path}"));
+                            pp_finished = true;
+                        }
+                        PpOcrEvent::Finished(Err(error)) => {
+                            st.pp_ocr_downloading = false;
+                            st.pp_ocr_status = Some(format!("模型下载失败：{error}"));
+                            pp_finished = true;
+                        }
+                    }
+                }
+            }
             if finished {
                 st.update_checking = false;
                 st.update_installing = false;
                 st.update_events = None;
+                if st.pp_ocr_events.is_none() {
+                    let _ = KillTimer(hwnd, TIMER_UPDATE);
+                }
+            }
+            if pp_finished && st.update_events.is_none() {
+                st.pp_ocr_events = None;
                 let _ = KillTimer(hwnd, TIMER_UPDATE);
             }
             let _ = InvalidateRect(hwnd, None, false);
@@ -2065,6 +2206,12 @@ fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) 
             if let Some(&(k, _)) = OCR_OPTIONS.get(idx) {
                 st.config.ocr_engine = k.to_string();
                 persist_config(st, "OCR 引擎已保存", false);
+            }
+        }
+        DropdownId::PpOcrModel => {
+            if let Some(&(key, _)) = PP_OCR_MODEL_OPTIONS.get(idx) {
+                st.config.pp_ocr_model_size = key.to_string();
+                persist_config(st, "PP-OCR 模型规格已保存", false);
             }
         }
         DropdownId::AiProtocol => {

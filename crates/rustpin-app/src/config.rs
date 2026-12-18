@@ -118,6 +118,7 @@ pub struct AppConfig {
     pub local_ocr_dir: String,
     pub pp_ocr_worker: String,
     pub pp_ocr_models: String,
+    pub pp_ocr_model_size: String,
     pub ai_ocr_protocol: String,
     pub ai_ocr_endpoint: String,
     pub ai_ocr_model: String,
@@ -187,7 +188,14 @@ impl Default for AppConfig {
             local_ocr_exe: String::new(),
             local_ocr_dir: String::new(),
             pp_ocr_worker: String::new(),
-            pp_ocr_models: String::new(),
+            pp_ocr_models: Self::default_app_data_dir()
+                .join("models")
+                .join("ppocr")
+                .join("v6")
+                .join("small")
+                .to_string_lossy()
+                .into_owned(),
+            pp_ocr_model_size: "small".into(),
             ai_ocr_protocol: "openai".into(),
             ai_ocr_endpoint: String::new(),
             ai_ocr_model: String::new(),
@@ -426,8 +434,8 @@ impl AppConfig {
             },
             windows: WindowsOcrConfig::default(),
             pp_ocr: PpOcrConfig {
-                worker_exe: opt_path(&self.pp_ocr_worker),
                 model_dir: opt_path(&self.pp_ocr_models),
+                model_size: self.pp_ocr_model_size.clone(),
                 ..PpOcrConfig::default()
             },
             ai_vision: AiVisionOcrConfig {
@@ -537,6 +545,10 @@ impl AppConfig {
         out.push_str(&format!(
             "pp_ocr_models = \"{}\"\n",
             escape_toml(&self.pp_ocr_models)
+        ));
+        out.push_str(&format!(
+            "pp_ocr_model_size = \"{}\"\n",
+            escape_toml(&self.pp_ocr_model_size)
         ));
         out.push_str(&format!(
             "ai_ocr_protocol = \"{}\"\n",
@@ -840,6 +852,12 @@ impl AppConfig {
                 "local_ocr_dir" => cfg.local_ocr_dir = unescape_toml(val),
                 "pp_ocr_worker" => cfg.pp_ocr_worker = unescape_toml(val),
                 "pp_ocr_models" => cfg.pp_ocr_models = unescape_toml(val),
+                "pp_ocr_model_size" => {
+                    let value = unescape_toml(val);
+                    if matches!(value.as_str(), "small" | "medium") {
+                        cfg.pp_ocr_model_size = value;
+                    }
+                }
                 "ai_ocr_protocol" => {
                     let s = unescape_toml(val);
                     if matches!(s.as_str(), "openai" | "ollama" | "anthropic") {
@@ -1525,6 +1543,7 @@ mod tests {
             local_ocr_dir: r"C:\Tools\runtime".into(),
             pp_ocr_worker: r"C:\Tools\ppocr.exe".into(),
             pp_ocr_models: r"C:\Tools\models".into(),
+            pp_ocr_model_size: "medium".into(),
             ai_ocr_protocol: "ollama".into(),
             ai_ocr_endpoint: "https://api.example.com/v1/chat/completions".into(),
             ai_ocr_model: "gpt-4o-mini".into(),
