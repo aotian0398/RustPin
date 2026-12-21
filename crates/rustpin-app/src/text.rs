@@ -46,6 +46,7 @@ use crate::theme::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextStyle {
+    UiHero,
     UiTitle,
     UiBody,
     UiBodySemibold,
@@ -58,8 +59,9 @@ pub enum TextStyle {
 }
 
 impl TextStyle {
-    const COUNT: usize = 9;
+    const COUNT: usize = 10;
     const ALL: [Self; Self::COUNT] = [
+        Self::UiHero,
         Self::UiTitle,
         Self::UiBody,
         Self::UiBodySemibold,
@@ -74,15 +76,16 @@ impl TextStyle {
     #[inline]
     const fn index(self) -> usize {
         match self {
-            Self::UiTitle => 0,
-            Self::UiBody => 1,
-            Self::UiBodySemibold => 2,
-            Self::UiRegular => 3,
-            Self::UiSemibold => 4,
-            Self::UiValue => 5,
-            Self::UiCaption => 6,
-            Self::MonoSemibold => 7,
-            Self::MonoRegular => 8,
+            Self::UiHero => 0,
+            Self::UiTitle => 1,
+            Self::UiBody => 2,
+            Self::UiBodySemibold => 3,
+            Self::UiRegular => 4,
+            Self::UiSemibold => 5,
+            Self::UiValue => 6,
+            Self::UiCaption => 7,
+            Self::MonoSemibold => 8,
+            Self::MonoRegular => 9,
         }
     }
 
@@ -91,6 +94,11 @@ impl TextStyle {
         let s = scale.clamp(1.0, 3.0);
         // 像素取整字号，确保微软雅黑在 100%/125%/150% DPI 下横竖笔画严格对齐物理像素网格。
         match self {
+            Self::UiHero => (
+                FONT_UI_FAMILY,
+                (30.0 * s).round().max(18.0),
+                DWRITE_FONT_WEIGHT_BOLD,
+            ),
             Self::UiTitle => (
                 FONT_UI_FAMILY,
                 (FONT_SIZE_UI_TITLE * s).round().max(11.0),

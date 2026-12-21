@@ -1,16 +1,15 @@
 //! 设置中心各分页内容绘制模块。
 //!
-//! 按侧边栏分页拆分为 8 个独立函数，仅保留必要且具备实际功能的设置项：
-//! - 系统（开机自启、历史条数、数据目录预览与切换）；
+//! 按侧边栏分页拆分为 7 个独立函数，仅保留必要且具备实际功能的设置项：
+//! - 系统（界面主题、开机自启、历史条数、数据目录预览与切换、配置导入/导出）；
 //! - 截图与贴图（快捷键提示卡、元素吸附模式、贴图光晕外观/双击行为/默认置顶）；
 //! - 标注（6 格自定义快捷色板、默认线宽/字号/圆角/文字描边、默认平铺水印样式与重置）；
-//! - 保存（自动保存开关、默认保存目录预览/更改/打开、文件命名格式、前缀与示例）；
+//! - 保存（自动保存开关、默认保存目录预览/打开、文件命名格式、前缀与示例）；
 //! - 文字识别（引擎切换与就绪状态、本地自动检测、路径预览选择、AI 接口与连接测试）；
 //! - 快捷键（全局热键录制与重置、内置快捷键参考表）；
-//! - 配置迁移（独立菜单，仅提供导出配置与导入配置）；
-//! - 关于（查看软件版本、检测更新源、自动/手动检查更新与导出诊断日志）。
+//! - 关于（查看软件版本、检测更新源、自动/手动检查更新、导出诊断日志与开源/社区入口）。
 
-use rustpin_core::PhysicalRect;
+use rustpin_core::{PhysicalRect, Rgba};
 use rustpin_ocr::create_engine;
 use rustpin_platform::MAX_EXTRA_CAPTURE_HOTKEYS;
 
@@ -19,9 +18,12 @@ use crate::config::{AnnotationPrefs, AppConfig};
 use crate::floating_ui::{
     draw_modern_button, draw_modern_input, draw_panel_card, ButtonStyle, ButtonVariant,
 };
-use crate::icons::{draw_app_icon, draw_github_icon};
+use crate::icons::{
+    draw_app_icon, draw_chat_icon, draw_external_link_icon, draw_github_icon, draw_refresh_icon,
+};
+use crate::render::{draw_chevron, Surface};
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
-use crate::theme::{self, DANGER};
+use crate::theme::{self, DANGER, WHITE};
 use crate::updater::CURRENT_VERSION;
 
 use super::controls::{draw_mini_checkerboard, InputAccessory, PageCtx, PathAction, PathKind};
@@ -64,20 +66,21 @@ pub(super) fn render_active_tab(
         SettingsTab::Save => render_save_tab(ctx, view, start_y),
         SettingsTab::Ocr => render_ocr_tab(ctx, view, start_y),
         SettingsTab::Shortcuts => render_shortcuts_tab(ctx, view, start_y),
-        SettingsTab::ConfigMigration => render_config_migration_tab(ctx, start_y),
         SettingsTab::About => render_about_tab(ctx, view, start_y),
     }
 }
 
-fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i32 {
+fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
     let pt = ctx.pt;
+    let s = ctx.scale();
     let cfg = view.config;
     let path_h = ctx.path_row_height();
 
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 4 + path_h;
+    // 卡片 1：常规与外观
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * 4;
     draw_panel_card(
         ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
         pt,
     );
     let mut ry = cy + pt.card_pad_y;
@@ -120,10 +123,22 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> 
         "截图历史保留条数",
         limit_label,
         DropdownId::HistoryLimit,
-        true,
+        false,
     );
-    ry += pt.row_h;
+    cy += card1_h;
 
+    // 卡片 2：唯一可修改的应用数据根路径
+    cy += (22.0 * s).round() as i32;
+    ctx.draw_section_title(cy, "配置与数据目录");
+    cy += (40.0 * s).round() as i32;
+
+    let card2_h = pt.card_pad_y * 2 + path_h + (22.0 * s).round() as i32;
+    draw_panel_card(
+        ctx.surface,
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card2_h as u32),
+        pt,
+    );
+    let mut r2 = cy + pt.card_pad_y;
     let is_custom_dir = AppConfig::is_custom_data_dir();
     let data_dir = AppConfig::app_data_dir().to_string_lossy().into_owned();
     let actions = [
@@ -149,17 +164,63 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> 
             width_dp: 80.0,
         },
     ];
-    ctx.path_preview_row(
-        ry,
-        "配置与数据目录",
+    r2 += ctx.path_preview_row(
+        r2,
+        "数据根目录（唯一路径入口）",
         PathKind::Folder,
         &data_dir,
         "",
         &actions,
         false,
     );
+    ctx.texts.push(TextRun {
+        x: ctx.inner_x(),
+        y: r2 - (2.0 * s).round() as i32,
+        width: ctx.inner_w(),
+        height: (20.0 * s).round() as i32,
+        text: "配置、截图历史、模型、日志及 pictures 保存目录均位于此目录下（更改将自动一并迁移）"
+            .into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::LeftEllipsis,
+        color: theme::palette().text_hint,
+    });
+    cy += card2_h;
 
-    cy + card_h
+    // 卡片 3：配置迁移（导出 / 导入 TOML）
+    cy += (22.0 * s).round() as i32;
+    ctx.draw_section_title(cy, "配置迁移");
+    cy += (40.0 * s).round() as i32;
+
+    let card3_h = pt.card_pad_y * 2 + pt.row_h * 2;
+    draw_panel_card(
+        ctx.surface,
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card3_h as u32),
+        pt,
+    );
+    let mut r3 = cy + pt.card_pad_y;
+    ctx.action_row(
+        r3,
+        "导出当前配置",
+        "导出配置",
+        108.0,
+        ButtonVariant::Primary,
+        false,
+        ControlId::ExportConfig,
+        true,
+    );
+    r3 += pt.row_h;
+    ctx.action_row(
+        r3,
+        "导入配置文件",
+        "导入配置",
+        108.0,
+        ButtonVariant::Secondary,
+        false,
+        ControlId::ImportConfig,
+        false,
+    );
+
+    cy + card3_h
 }
 
 fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
@@ -448,7 +509,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
     let ix = ctx.inner_x();
     let path_h = ctx.path_row_height();
 
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 3 + path_h;
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * 3 + path_h + (22.0 * s).round() as i32;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
@@ -466,31 +527,36 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
     );
     ry += pt.row_h;
 
-    let save_actions = [
-        PathAction {
-            label: "更改...",
-            id: ControlId::BrowseFolder(PathField::SaveDir),
-            variant: ButtonVariant::Secondary,
-            disabled: false,
-            width_dp: 68.0,
-        },
-        PathAction {
-            label: "打开",
-            id: ControlId::OpenSaveDir,
-            variant: ButtonVariant::Primary,
-            disabled: false,
-            width_dp: 58.0,
-        },
-    ];
+    let pictures_dir = AppConfig::pictures_dir().to_string_lossy().into_owned();
+    let save_actions = [PathAction {
+        label: "打开",
+        id: ControlId::OpenSaveDir,
+        variant: ButtonVariant::Primary,
+        disabled: false,
+        width_dp: 58.0,
+    }];
     ry += ctx.path_preview_row(
         ry,
-        "默认保存目录",
+        "保存位置（自动跟随配置与数据目录）",
         PathKind::Folder,
-        &cfg.save_dir,
+        &pictures_dir,
         "未设置",
         &save_actions,
-        true,
+        false,
     );
+    ctx.texts.push(TextRun {
+        x: ix,
+        y: ry - (4.0 * s).round() as i32,
+        width: ctx.inner_w(),
+        height: (20.0 * s).round() as i32,
+        text: "如需更改位置，请前往「系统 → 配置与数据目录」".into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::LeftEllipsis,
+        color: theme::palette().text_hint,
+    });
+    ry += (22.0 * s).round() as i32;
+    ctx.surface
+        .fill_rect(ix, ry - 1, ctx.inner_w(), 1, theme::palette().divider);
 
     let fmt_label = SAVE_NAME_FORMAT_OPTIONS
         .iter()
@@ -577,18 +643,6 @@ fn ocr_path_actions(field: PathField, is_folder: bool, has_value: bool) -> Vec<P
             disabled: false,
             width_dp: 56.0,
         });
-    }
-    if matches!(field, PathField::PpOcrModels) {
-        actions.insert(
-            0,
-            PathAction {
-                label: "下载模型",
-                id: ControlId::DownloadPpOcr,
-                variant: ButtonVariant::Primary,
-                disabled: false,
-                width_dp: 76.0,
-            },
-        );
     }
     actions
 }
@@ -726,7 +780,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
             r2 += pt.row_h;
 
             let bridge_actions = ocr_path_actions(
-                PathField::LocalOcrBridge,
+                PathField::Bridge,
                 false,
                 !cfg.local_ocr_bridge.trim().is_empty(),
             );
@@ -740,11 +794,8 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 true,
             );
 
-            let exe_actions = ocr_path_actions(
-                PathField::LocalOcrExe,
-                false,
-                !cfg.local_ocr_exe.trim().is_empty(),
-            );
+            let exe_actions =
+                ocr_path_actions(PathField::Exe, false, !cfg.local_ocr_exe.trim().is_empty());
             r2 += ctx.path_preview_row(
                 r2,
                 "OCR 组件路径",
@@ -755,11 +806,8 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 true,
             );
 
-            let dir_actions = ocr_path_actions(
-                PathField::LocalOcrDir,
-                true,
-                !cfg.local_ocr_dir.trim().is_empty(),
-            );
+            let dir_actions =
+                ocr_path_actions(PathField::Dir, true, !cfg.local_ocr_dir.trim().is_empty());
             ctx.path_preview_row(
                 r2,
                 "运行库目录",
@@ -798,16 +846,30 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 color: theme::palette().text_hint,
             });
 
-            let models_actions = ocr_path_actions(
-                PathField::PpOcrModels,
-                true,
-                !cfg.pp_ocr_models.trim().is_empty(),
-            );
+            let model_dir_str = AppConfig::pp_ocr_models_dir(&cfg.pp_ocr_model_size)
+                .to_string_lossy()
+                .into_owned();
+            let models_actions = [
+                PathAction {
+                    label: "下载模型",
+                    id: ControlId::DownloadPpOcr,
+                    variant: ButtonVariant::Primary,
+                    disabled: false,
+                    width_dp: 76.0,
+                },
+                PathAction {
+                    label: "打开",
+                    id: ControlId::OpenPpOcrModelsDir,
+                    variant: ButtonVariant::Secondary,
+                    disabled: false,
+                    width_dp: 58.0,
+                },
+            ];
             ctx.path_preview_row(
                 r2,
-                "模型目录",
+                "模型目录（自动跟随配置与数据目录）",
                 PathKind::Folder,
-                &cfg.pp_ocr_models,
+                &model_dir_str,
                 "未下载",
                 &models_actions,
                 false,
@@ -1365,166 +1427,453 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     cy + card_h
 }
 
-fn render_config_migration_tab(ctx: &mut PageCtx<'_, '_>, cy: i32) -> i32 {
-    let pt = ctx.pt;
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 2;
-    draw_panel_card(
-        ctx.surface,
-        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
-        pt,
-    );
-    let mut ry = cy + pt.card_pad_y;
+/// 在关于页大卡片右上角绘制柔光氛围与半透明玻璃取景框装饰（严格裁剪在圆角卡片内部）。
+fn draw_about_ambient_backdrop(surface: &mut Surface<'_>, card: PhysicalRect, radius: f32, s: f32) {
+    let dark = theme::is_dark();
+    let cx_card = card.x as f32 + card.width as f32 * 0.5;
+    let cy_card = card.y as f32 + card.height as f32 * 0.5;
+    let hx_card = card.width as f32 * 0.5 - radius;
+    let hy_card = card.height as f32 * 0.5 - radius;
 
-    ctx.action_row(
-        ry,
-        "导出当前配置",
-        "导出配置",
-        108.0,
-        ButtonVariant::Primary,
-        false,
-        ControlId::ExportConfig,
-        true,
-    );
-    ry += pt.row_h;
+    let card_cov = |px: f32, py: f32| -> f32 {
+        let qx = (px - cx_card).abs() - hx_card;
+        let qy = (py - cy_card).abs() - hy_card;
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius;
+        (0.5 - d).clamp(0.0, 1.0)
+    };
 
-    ctx.action_row(
-        ry,
-        "导入配置文件",
-        "导入配置",
-        108.0,
-        ButtonVariant::Secondary,
-        false,
-        ControlId::ImportConfig,
-        false,
+    let sd_rbox = |lx: f32, ly: f32, hw: f32, hh: f32, r: f32| -> f32 {
+        let qx = lx.abs() - (hw - r);
+        let qy = ly.abs() - (hh - r);
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    };
+
+    let sd_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let pax = px - ax;
+        let pay = py - ay;
+        let bax = bx - ax;
+        let bay = by - ay;
+        let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
+        let dx = pax - bax * h;
+        let dy = pay - bay * h;
+        (dx * dx + dy * dy).sqrt()
+    };
+
+    // 1) 右上角柔光径向光晕（天蓝 + 暖杏），仅遍历右上区域以保持极低渲染开销。
+    let blue_cx = card.right() as f32 - 110.0 * s;
+    let blue_cy = card.y as f32 + 98.0 * s;
+    let blue_r = 210.0 * s;
+    let blue_col = if dark {
+        Rgba::new(0x1E, 0x4A, 0x80, 0xFF)
+    } else {
+        Rgba::new(0xC8, 0xE2, 0xFF, 0xFF)
+    };
+    let blue_peak = if dark { 0.34 } else { 0.44 };
+
+    let peach_cx = card.right() as f32 - 24.0 * s;
+    let peach_cy = card.y as f32 + 78.0 * s;
+    let peach_r = 148.0 * s;
+    let peach_col = if dark {
+        Rgba::new(0x6E, 0x3F, 0x2A, 0xFF)
+    } else {
+        Rgba::new(0xFF, 0xDE, 0xC6, 0xFF)
+    };
+    let peach_peak = if dark { 0.24 } else { 0.42 };
+
+    let gx0 = (blue_cx - blue_r).floor().max(card.x as f32) as i32;
+    let gy0 = card.y.max(0);
+    let gx1 = card.right().min(surface.width() as i32);
+    let gy1 = (blue_cy + blue_r).ceil().min(card.bottom() as f32) as i32;
+
+    for py in gy0..gy1 {
+        let fy = py as f32 + 0.5;
+        let dy_b = fy - blue_cy;
+        let dy_p = fy - peach_cy;
+        for px in gx0..gx1 {
+            let fx = px as f32 + 0.5;
+            let mask = card_cov(fx, fy);
+            if mask <= 0.0 {
+                continue;
+            }
+            let db = (fx - blue_cx).hypot(dy_b);
+            if db < blue_r {
+                let t = 1.0 - db / blue_r;
+                surface.blend_pixel(px, py, blue_col, t * t * blue_peak * mask);
+            }
+            let dp = (fx - peach_cx).hypot(dy_p);
+            if dp < peach_r {
+                let t = 1.0 - dp / peach_r;
+                surface.blend_pixel(px, py, peach_col, t * t * peach_peak * mask);
+            }
+        }
+    }
+
+    // 卡片过窄时跳过几何玻璃卡片装饰，确保中央 Logo 与标题保持充足留白。
+    if (card.width as f32) < 470.0 * s {
+        return;
+    }
+
+    // 2) 辅助旋转圆角矩形绘制闭包（内部严格受卡片圆角裁剪）。
+    let draw_glass_tile = |surface: &mut Surface<'_>,
+                           tcx: f32,
+                           tcy: f32,
+                           hw: f32,
+                           hh: f32,
+                           r: f32,
+                           angle_deg: f32,
+                           fill_top: Rgba,
+                           fill_bot: Rgba,
+                           fill_alpha: f32,
+                           border: Rgba,
+                           border_alpha: f32,
+                           shadow_alpha: f32| {
+        let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
+        let pad = hw.hypot(hh) + 16.0 * s;
+        let x0 = (tcx - pad).floor().max(card.x as f32) as i32;
+        let y0 = (tcy - pad).floor().max(card.y as f32) as i32;
+        let x1 = (tcx + pad).ceil().min(card.right() as f32) as i32;
+        let y1 = (tcy + pad).ceil().min(card.bottom() as f32) as i32;
+        let shadow_col = Rgba::new(0x1B, 0x3A, 0x62, 0xFF);
+        let lerp_u8 = |a: u8, b: u8, t: f32| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let mask = card_cov(fx, fy);
+                if mask <= 0.0 {
+                    continue;
+                }
+                let dx = fx - tcx;
+                let dy = fy - tcy;
+                if shadow_alpha > 0.0 {
+                    let sdx = dx - 2.0 * s;
+                    let sdy = dy - 7.0 * s;
+                    let slx = sdx * cos_a + sdy * sin_a;
+                    let sly = -sdx * sin_a + sdy * cos_a;
+                    let sd = sd_rbox(slx, sly, hw, hh, r);
+                    if sd < 10.0 * s {
+                        let st = (1.0 - (sd / (10.0 * s)).max(0.0)).powi(2);
+                        surface.blend_pixel(px, py, shadow_col, st * shadow_alpha * mask);
+                    }
+                }
+                let lx = dx * cos_a + dy * sin_a;
+                let ly = -dx * sin_a + dy * cos_a;
+                let d = sd_rbox(lx, ly, hw, hh, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let t = ((ly + hh) / (hh * 2.0).max(1.0)).clamp(0.0, 1.0);
+                    let fc = Rgba::new(
+                        lerp_u8(fill_top.r, fill_bot.r, t),
+                        lerp_u8(fill_top.g, fill_bot.g, t),
+                        lerp_u8(fill_top.b, fill_bot.b, t),
+                        255,
+                    );
+                    surface.blend_pixel(px, py, fc, cov * fill_alpha * mask);
+                }
+                let border_cov = ((0.5 - d).clamp(0.0, 1.0)
+                    - (0.5 - (d + 1.15 * s)).clamp(0.0, 1.0))
+                .clamp(0.0, 1.0);
+                if border_cov > 0.0 && border_alpha > 0.0 {
+                    surface.blend_pixel(px, py, border, border_cov * border_alpha * mask);
+                }
+            }
+        }
+    };
+
+    // 远景小图片玻璃卡（左上）
+    let small_cx = card.right() as f32 - 148.0 * s;
+    let small_cy = card.y as f32 + 74.0 * s;
+    draw_glass_tile(
+        surface,
+        small_cx,
+        small_cy,
+        24.0 * s,
+        19.0 * s,
+        7.0 * s,
+        -12.0,
+        if dark {
+            Rgba::new(0x28, 0x3A, 0x52, 0xFF)
+        } else {
+            Rgba::new(0xF6, 0xFA, 0xFF, 0xFF)
+        },
+        if dark {
+            Rgba::new(0x1E, 0x2F, 0x47, 0xFF)
+        } else {
+            Rgba::new(0xDB, 0xEC, 0xFF, 0xFF)
+        },
+        if dark { 0.42 } else { 0.62 },
+        if dark {
+            Rgba::new(0x64, 0x95, 0xD2, 0xFF)
+        } else {
+            WHITE
+        },
+        if dark { 0.30 } else { 0.72 },
+        0.0,
     );
 
-    cy + card_h
+    // 远景右侧浅蓝山峰照片卡片
+    let back_cx = card.right() as f32 - 58.0 * s;
+    let back_cy = card.y as f32 + 128.0 * s;
+    draw_glass_tile(
+        surface,
+        back_cx,
+        back_cy,
+        34.0 * s,
+        27.0 * s,
+        9.0 * s,
+        8.0,
+        if dark {
+            Rgba::new(0x27, 0x48, 0x6F, 0xFF)
+        } else {
+            Rgba::new(0xDA, 0xEE, 0xFF, 0xFF)
+        },
+        if dark {
+            Rgba::new(0x1D, 0x37, 0x5A, 0xFF)
+        } else {
+            Rgba::new(0xB3, 0xDB, 0xFA, 0xFF)
+        },
+        if dark { 0.56 } else { 0.72 },
+        if dark {
+            Rgba::new(0x70, 0xA8, 0xE8, 0xFF)
+        } else {
+            WHITE
+        },
+        if dark { 0.28 } else { 0.76 },
+        if dark { 0.14 } else { 0.05 },
+    );
+
+    // 在右侧卡片内部叠绘极简太阳与山影轮廓
+    let draw_photo_glyph =
+        |surface: &mut Surface<'_>, gcx: f32, gcy: f32, gs: f32, ang_deg: f32, alpha: f32| {
+            let (sin_a, cos_a) = ang_deg.to_radians().sin_cos();
+            let pad = 32.0 * gs;
+            let x0 = (gcx - pad).floor().max(card.x as f32) as i32;
+            let y0 = (gcy - pad).floor().max(card.y as f32) as i32;
+            let x1 = (gcx + pad).ceil().min(card.right() as f32) as i32;
+            let y1 = (gcy + pad).ceil().min(card.bottom() as f32) as i32;
+            let col = if dark {
+                Rgba::new(0x7F, 0xBE, 0xFF, 0xFF)
+            } else {
+                Rgba::new(0x5B, 0xAC, 0xF5, 0xFF)
+            };
+            let sun_col = if dark {
+                Rgba::new(0xB4, 0xDA, 0xFF, 0xFF)
+            } else {
+                Rgba::new(0xF6, 0xFB, 0xFF, 0xFF)
+            };
+            for py in y0..y1 {
+                let fy = py as f32 + 0.5;
+                for px in x0..x1 {
+                    let fx = px as f32 + 0.5;
+                    let mask = card_cov(fx, fy);
+                    if mask <= 0.0 {
+                        continue;
+                    }
+                    let dx = fx - gcx;
+                    let dy = fy - gcy;
+                    let lx = (dx * cos_a + dy * sin_a) / gs;
+                    let ly = (-dx * sin_a + dy * cos_a) / gs;
+                    if sd_rbox(lx, ly, 26.0, 19.0, 4.0) > 0.0 {
+                        continue;
+                    }
+                    // 小太阳
+                    let d_sun = (lx - 11.0).hypot(ly + 8.0) - 4.0;
+                    let cov_sun = (0.5 - d_sun * gs).clamp(0.0, 1.0);
+                    if cov_sun > 0.0 {
+                        surface.blend_pixel(px, py, sun_col, cov_sun * alpha * 1.15 * mask);
+                    }
+                    // 双层柔和山峰剪影
+                    let m1_h = 18.0 - ((lx + 7.0) * 0.92).abs();
+                    let m2_h = 13.0 - ((lx - 11.0) * 0.95).abs();
+                    let ridge = (19.0 - m1_h).min(19.0 - m2_h);
+                    if ly >= ridge {
+                        let cov_m = ((ly - ridge) * gs + 0.5).clamp(0.0, 1.0);
+                        surface.blend_pixel(px, py, col, cov_m * alpha * mask);
+                    }
+                }
+            }
+        };
+    draw_photo_glyph(
+        surface,
+        back_cx,
+        back_cy,
+        s,
+        8.0,
+        if dark { 0.40 } else { 0.48 },
+    );
+    draw_photo_glyph(surface, small_cx, small_cy, s * 0.62, -12.0, 0.28);
+
+    // 主前景倾斜毛玻璃取景框卡片
+    let main_cx = card.right() as f32 - 102.0 * s;
+    let main_cy = card.y as f32 + 100.0 * s;
+    let main_ang = -11.0_f32;
+    draw_glass_tile(
+        surface,
+        main_cx,
+        main_cy,
+        35.0 * s,
+        35.0 * s,
+        14.0 * s,
+        main_ang,
+        if dark {
+            Rgba::new(0x2A, 0x3C, 0x55, 0xFF)
+        } else {
+            Rgba::new(0xFF, 0xFF, 0xFF, 0xFF)
+        },
+        if dark {
+            Rgba::new(0x1E, 0x2B, 0x40, 0xFF)
+        } else {
+            Rgba::new(0xF0, 0xF7, 0xFF, 0xFF)
+        },
+        if dark { 0.72 } else { 0.88 },
+        if dark {
+            Rgba::new(0x6D, 0xA0, 0xDB, 0xFF)
+        } else {
+            WHITE
+        },
+        if dark { 0.42 } else { 0.94 },
+        if dark { 0.26 } else { 0.09 },
+    );
+
+    // 主玻璃卡片内的四角取景框与中央光圈圆环（淡蓝到青色微渐变）
+    let (sin_m, cos_m) = main_ang.to_radians().sin_cos();
+    let pad = 42.0 * s;
+    let mx0 = (main_cx - pad).floor().max(card.x as f32) as i32;
+    let my0 = (main_cy - pad).floor().max(card.y as f32) as i32;
+    let mx1 = (main_cx + pad).ceil().min(card.right() as f32) as i32;
+    let my1 = (main_cy + pad).ceil().min(card.bottom() as f32) as i32;
+    let stroke_h = 2.0 * s;
+    for py in my0..my1 {
+        let fy = py as f32 + 0.5;
+        for px in mx0..mx1 {
+            let fx = px as f32 + 0.5;
+            let mask = card_cov(fx, fy);
+            if mask <= 0.0 {
+                continue;
+            }
+            let dx = fx - main_cx;
+            let dy = fy - main_cy;
+            let lx = (dx * cos_m + dy * sin_m) / s;
+            let ly = (-dx * sin_m + dy * cos_m) / s;
+            // 四角利用象限镜像简化 SDF
+            let qx = lx.abs();
+            let qy = ly.abs();
+            let corner_r = 5.5;
+            let half = 18.0;
+            let arm = 9.0;
+            let c_in = half - corner_r;
+            let d_arc = ((qx - c_in).max(0.0).hypot((qy - c_in).max(0.0)) - corner_r).abs();
+            let d_corner = if qx >= c_in && qy >= c_in {
+                d_arc
+            } else {
+                sd_seg(qx, qy, half - arm, half, c_in, half).min(sd_seg(
+                    qx,
+                    qy,
+                    half,
+                    half - arm,
+                    half,
+                    c_in,
+                ))
+            };
+            let d_ring = (lx.hypot(ly) - 7.8).abs();
+            let d_px = d_corner.min(d_ring) * s - stroke_h;
+            let cov = (0.5 - d_px).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let t = ((lx + 18.0) / 36.0).clamp(0.0, 1.0);
+                let c = if dark {
+                    Rgba::new(
+                        (0x52 as f32 + (0x67 - 0x52) as f32 * t).round() as u8,
+                        (0xA6 as f32 + (0xD2 - 0xA6) as f32 * t).round() as u8,
+                        (0xFF as f32 + (0xFA - 0xFF) as f32 * t).round() as u8,
+                        255,
+                    )
+                } else {
+                    Rgba::new(
+                        (0x46 as f32 + (0x6C - 0x46) as f32 * t).round() as u8,
+                        (0x9C as f32 + (0xC9 - 0x9C) as f32 * t).round() as u8,
+                        (0xFA as f32 + (0xF5 - 0xFA) as f32 * t).round() as u8,
+                        255,
+                    )
+                };
+                surface.blend_pixel(px, py, c, cov * (if dark { 0.85 } else { 0.78 }) * mask);
+            }
+        }
+    }
+
+    // 两侧漂浮的小装饰角标（左下蓝色 L，右上暖珊瑚色 ┐）
+    let draw_accent_bracket =
+        |surface: &mut Surface<'_>, bcx: f32, bcy: f32, ang_deg: f32, color: Rgba, alpha: f32| {
+            let (sin_b, cos_b) = ang_deg.to_radians().sin_cos();
+            let pad = 20.0 * s;
+            let x0 = (bcx - pad).floor().max(card.x as f32) as i32;
+            let y0 = (bcy - pad).floor().max(card.y as f32) as i32;
+            let x1 = (bcx + pad).ceil().min(card.right() as f32) as i32;
+            let y1 = (bcy + pad).ceil().min(card.bottom() as f32) as i32;
+            for py in y0..y1 {
+                let fy = py as f32 + 0.5;
+                for px in x0..x1 {
+                    let fx = px as f32 + 0.5;
+                    let mask = card_cov(fx, fy);
+                    if mask <= 0.0 {
+                        continue;
+                    }
+                    let dx = fx - bcx;
+                    let dy = fy - bcy;
+                    let lx = (dx * cos_b + dy * sin_b) / s;
+                    let ly = (-dx * sin_b + dy * cos_b) / s;
+                    let d_clean = if lx <= -4.5 && ly >= 5.5 {
+                        ((lx + 4.5).hypot(ly - 5.5) - 2.5).abs()
+                    } else {
+                        sd_seg(lx, ly, -7.0, -7.0, -7.0, 5.5)
+                            .min(sd_seg(lx, ly, -4.5, 8.0, 7.0, 8.0))
+                    };
+                    let cov = (0.5 - (d_clean * s - 1.55 * s)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        surface.blend_pixel(px, py, color, cov * alpha * mask);
+                    }
+                }
+            }
+        };
+    draw_accent_bracket(
+        surface,
+        card.right() as f32 - 154.0 * s,
+        card.y as f32 + 150.0 * s,
+        -12.0,
+        if dark {
+            Rgba::new(0x5B, 0x9B, 0xE8, 0xFF)
+        } else {
+            Rgba::new(0x69, 0xA2, 0xEA, 0xFF)
+        },
+        if dark { 0.65 } else { 0.72 },
+    );
+    draw_accent_bracket(
+        surface,
+        card.right() as f32 - 44.0 * s,
+        card.y as f32 + 44.0 * s,
+        166.0,
+        if dark {
+            Rgba::new(0xE8, 0x8F, 0x6A, 0xFF)
+        } else {
+            Rgba::new(0xF1, 0x9A, 0x76, 0xFF)
+        },
+        if dark { 0.65 } else { 0.74 },
+    );
 }
 
 fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i32 {
     let pt = ctx.pt;
     let s = ctx.scale();
-    let card_x = ctx.content_x + (8.0 * s).round() as i32;
-    let card_w = (ctx.content_w - (16.0 * s).round() as i32).max(1);
-    let inner_x = card_x + (24.0 * s).round() as i32;
-    let inner_w = (card_w - (48.0 * s).round() as i32).max(1);
-    let button_gap = (10.0 * s).round() as i32;
-    let button_w = ((inner_w - button_gap * 2) / 3).max(1);
-    let compact_buttons = button_w < (88.0 * s).round() as i32;
-    let footer_w = inner_w;
-    let compact_footer = footer_w < (330.0 * s).round() as i32;
-    let compact_links = footer_w < (390.0 * s).round() as i32;
-    let hero_h = (410.0 * s).round() as i32
-        + if compact_buttons {
-            (58.0 * s).round() as i32
-        } else {
-            0
-        }
-        + if compact_footer {
-            (24.0 * s).round() as i32
-        } else {
-            0
-        }
-        + if compact_links {
-            (24.0 * s).round() as i32
-        } else {
-            0
-        };
-    let card = PhysicalRect::new(card_x, cy, card_w as u32, hero_h as u32);
-    draw_panel_card(ctx.surface, card, pt);
+    let pal = theme::palette();
+    let card_x = ctx.content_x + (4.0 * s).round() as i32;
+    let card_w = (ctx.content_w - (8.0 * s).round() as i32).max(1);
+    let inner_x = card_x + (28.0 * s).round() as i32;
+    let inner_w = (card_w - (56.0 * s).round() as i32).max(1);
 
-    let app_icon_size = (64.0 * s).round().max(1.0) as u32;
-    draw_app_icon(
-        ctx.surface,
-        PhysicalRect::new(
-            card_x + (card_w - app_icon_size as i32) / 2,
-            cy + (24.0 * s).round() as i32,
-            app_icon_size,
-            app_icon_size,
-        ),
-    );
-
-    let title_y = cy + (122.0 * s).round() as i32;
-    ctx.texts.push(TextRun {
-        x: card_x,
-        y: title_y,
-        width: card_w,
-        height: (43.0 * s).round() as i32,
-        text: "RustPin".into(),
-        style: TextStyle::UiTitle,
-        align: TextAlign::Center,
-        color: theme::palette().text,
-    });
-    let badge_y = cy + (180.0 * s).round() as i32;
-    let badge_h = (28.0 * s).round() as i32;
-    let ver = format!("v{CURRENT_VERSION}");
-    let ver_w = (measure_text_width(&ver, TextStyle::MonoSemibold, s).ceil() as i32
-        + (24.0 * s).round() as i32)
-        .max((72.0 * s).round() as i32);
-    let beta_tw = measure_text_width("Win64 · 单文件", TextStyle::UiCaption, s).ceil() as i32;
-    let beta_w = beta_tw + (24.0 * s).round() as i32;
-    let gap = (8.0 * s).round() as i32;
-    let total_badge_w = ver_w + gap + beta_w;
-    let badges_x = card_x + (card_w - total_badge_w) / 2;
-    let ver_rc = PhysicalRect::new(badges_x, badge_y, ver_w as u32, badge_h as u32);
-    let beta_rc = PhysicalRect::new(
-        badges_x + ver_w + gap,
-        badge_y,
-        beta_w as u32,
-        badge_h as u32,
-    );
-    ctx.surface
-        .fill_rounded_rect(ver_rc, badge_h as f32 * 0.5, theme::palette().surface);
-    ctx.surface
-        .stroke_rounded_rect(ver_rc, badge_h as f32 * 0.5, 1.0, pt.border);
-    ctx.texts.push(TextRun {
-        x: ver_rc.x,
-        y: ver_rc.y,
-        width: ver_rc.width as i32,
-        height: ver_rc.height as i32,
-        text: ver,
-        style: TextStyle::MonoSemibold,
-        align: TextAlign::Center,
-        color: theme::palette().text,
-    });
-    ctx.surface
-        .fill_rounded_rect(beta_rc, badge_h as f32 * 0.5, theme::palette().success_soft);
-    ctx.texts.push(TextRun {
-        x: beta_rc.x,
-        y: beta_rc.y,
-        width: beta_rc.width as i32,
-        height: beta_rc.height as i32,
-        text: "Win64 · 单文件".into(),
-        style: TextStyle::UiCaption,
-        align: TextAlign::Center,
-        color: theme::palette().success_text,
-    });
-    ctx.texts.push(TextRun {
-        x: card_x + (24.0 * s).round() as i32,
-        y: cy + (220.0 * s).round() as i32,
-        width: card_w - (48.0 * s).round() as i32,
-        height: (26.0 * s).round() as i32,
-        text: "轻巧、顺手，专注每一次屏幕表达".into(),
-        style: TextStyle::UiBody,
-        align: TextAlign::Center,
-        color: theme::palette().text_hint,
-    });
-    if let Some(latest) = view.update_available {
-        ctx.texts.push(TextRun {
-            x: card_x + 24,
-            y: cy + (246.0 * s).round() as i32,
-            width: card_w - 48,
-            height: (22.0 * s).round() as i32,
-            text: format!("新版本 {latest} 已可用"),
-            style: TextStyle::UiCaption,
-            align: TextAlign::Center,
-            color: theme::palette().success_text,
-        });
-    }
-
-    // 三个横向主操作：检查更新保持唯一的主按钮，其余入口使用清晰的白底描边按钮。
-    let button_h = (40.0 * s).round() as i32;
-    let button_y = cy + (270.0 * s).round() as i32;
     let update_label = if view.update_installing {
         "正在更新..."
     } else if view.update_checking {
@@ -1535,217 +1884,414 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         "检查更新"
     };
     let update_disabled = view.update_checking || view.update_installing;
+
+    let icon_sz = (15.0 * s).round() as i32;
+    let btn_icon_gap = (7.0 * s).round() as i32;
+    let btn_pad_x = (18.0 * s).round() as i32;
+    let btn_gap = (12.0 * s).round() as i32;
+    let calc_btn_w = |label: &str, min_dp: f32| -> i32 {
+        let tw = measure_text_width(label, TextStyle::UiSemibold, s).ceil() as i32;
+        (tw + icon_sz + btn_icon_gap + btn_pad_x * 2).max((min_dp * s).round() as i32)
+    };
+    let w_update = calc_btn_w(update_label, 114.0);
+    let w_issue = calc_btn_w("反馈问题", 108.0);
+    let w_repo = calc_btn_w("开源仓库", 108.0);
+    let total_btns_w = w_update + w_issue + w_repo + btn_gap * 2;
+    let compact_buttons = total_btns_w > inner_w;
+    let compact_footer = inner_w < (410.0 * s).round() as i32;
+    let has_update_tip = view.update_available.is_some();
+    let show_progress = view.update_installing && view.download_progress.is_some();
+
+    let mut cur_y = cy + (58.0 * s).round() as i32;
+    let logo_box_y = cur_y;
+    cur_y += (84.0 * s).round() as i32;
+    let title_y = cur_y + (20.0 * s).round() as i32;
+    cur_y = title_y + (44.0 * s).round() as i32;
+    let badge_y = cur_y + (12.0 * s).round() as i32;
+    let badge_h = (26.0 * s).round() as i32;
+    cur_y = badge_y + badge_h;
+    let slogan_y = cur_y + (16.0 * s).round() as i32;
+    cur_y = slogan_y + (24.0 * s).round() as i32;
+    let update_tip_y = cur_y + (4.0 * s).round() as i32;
+    if has_update_tip {
+        cur_y = update_tip_y + (20.0 * s).round() as i32;
+    }
+    let button_y = cur_y + (26.0 * s).round() as i32;
+    let button_h = (38.0 * s).round() as i32;
+    cur_y = if compact_buttons {
+        button_y + button_h * 2 + (10.0 * s).round() as i32
+    } else {
+        button_y + button_h
+    };
+    let status_row_y = cur_y + (18.0 * s).round() as i32;
+    let status_row_h = (28.0 * s).round() as i32;
+    cur_y = status_row_y + status_row_h;
+    let progress_y = cur_y + (8.0 * s).round() as i32;
+    if show_progress {
+        cur_y = progress_y + (6.0 * s).round() as i32;
+    }
+    let divider_y = cur_y + (44.0 * s).round() as i32;
+    let footer_y = divider_y + (18.0 * s).round() as i32;
+    let footer_h = if compact_footer {
+        (50.0 * s).round() as i32
+    } else {
+        (24.0 * s).round() as i32
+    };
+    let hero_h = (footer_y + footer_h + (22.0 * s).round() as i32) - cy;
+
+    let card = PhysicalRect::new(card_x, cy, card_w as u32, hero_h as u32);
+    draw_panel_card(ctx.surface, card, pt);
+    draw_about_ambient_backdrop(ctx.surface, card, pt.card_radius, s);
+    ctx.surface
+        .stroke_rounded_rect(card, pt.card_radius, 1.0, pt.border);
+
+    // 居中抬升圆角 Logo 容器
+    let logo_box_sz = (84.0 * s).round() as u32;
+    let logo_box_r = 20.0 * s;
+    let logo_box = PhysicalRect::new(
+        card_x + (card_w - logo_box_sz as i32) / 2,
+        logo_box_y,
+        logo_box_sz,
+        logo_box_sz,
+    );
+    ctx.surface
+        .draw_soft_shadow(logo_box, logo_box_r, (4.0 * s).round() as i32);
+    ctx.surface.fill_rounded_rect(
+        logo_box,
+        logo_box_r,
+        if pal.is_dark {
+            Rgba::new(0x28, 0x2F, 0x3A, 0xFF)
+        } else {
+            WHITE
+        },
+    );
+    ctx.surface.stroke_rounded_rect(
+        logo_box,
+        logo_box_r,
+        1.0,
+        if pal.is_dark {
+            Rgba::new(0x3B, 0x45, 0x56, 0xFF)
+        } else {
+            Rgba::new(0xE8, 0xED, 0xF5, 0xFF)
+        },
+    );
+    let app_icon_size = (56.0 * s).round().max(1.0) as u32;
+    draw_app_icon(
+        ctx.surface,
+        PhysicalRect::new(
+            logo_box.x + (logo_box.width as i32 - app_icon_size as i32) / 2,
+            logo_box.y + (logo_box.height as i32 - app_icon_size as i32) / 2,
+            app_icon_size,
+            app_icon_size,
+        ),
+    );
+
+    // 粗体大标题
+    ctx.texts.push(TextRun {
+        x: card_x,
+        y: title_y,
+        width: card_w,
+        height: (44.0 * s).round() as i32,
+        text: "RustPin".into(),
+        style: TextStyle::UiHero,
+        align: TextAlign::Center,
+        color: pal.text,
+    });
+
+    // 版本号与平台标签胶囊
+    let ver = format!("v{CURRENT_VERSION}");
+    let ver_w = (measure_text_width(&ver, TextStyle::MonoSemibold, s).ceil() as i32
+        + (22.0 * s).round() as i32)
+        .max((66.0 * s).round() as i32);
+    let tag_tw = measure_text_width("Win64 · 单文件", TextStyle::UiCaption, s).ceil() as i32;
+    let tag_w = tag_tw + (22.0 * s).round() as i32;
+    let badge_gap = (8.0 * s).round() as i32;
+    let badges_x = card_x + (card_w - (ver_w + badge_gap + tag_w)) / 2;
+    let ver_rc = PhysicalRect::new(badges_x, badge_y, ver_w as u32, badge_h as u32);
+    let tag_rc = PhysicalRect::new(
+        badges_x + ver_w + badge_gap,
+        badge_y,
+        tag_w as u32,
+        badge_h as u32,
+    );
+    ctx.surface
+        .fill_rounded_rect(ver_rc, badge_h as f32 * 0.5, pal.hover);
+    ctx.surface
+        .stroke_rounded_rect(ver_rc, badge_h as f32 * 0.5, 1.0, pal.border);
+    ctx.texts.push(TextRun {
+        x: ver_rc.x,
+        y: ver_rc.y,
+        width: ver_rc.width as i32,
+        height: ver_rc.height as i32,
+        text: ver,
+        style: TextStyle::MonoSemibold,
+        align: TextAlign::Center,
+        color: pal.text_muted,
+    });
+    ctx.surface
+        .fill_rounded_rect(tag_rc, badge_h as f32 * 0.5, pal.active);
+    ctx.texts.push(TextRun {
+        x: tag_rc.x,
+        y: tag_rc.y,
+        width: tag_rc.width as i32,
+        height: tag_rc.height as i32,
+        text: "Win64 · 单文件".into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::Center,
+        color: pal.accent_text,
+    });
+
+    // 标语与新版本提示
+    ctx.texts.push(TextRun {
+        x: inner_x,
+        y: slogan_y,
+        width: inner_w,
+        height: (24.0 * s).round() as i32,
+        text: "轻巧、顺手，专注每一次屏幕表达".into(),
+        style: TextStyle::UiBody,
+        align: TextAlign::Center,
+        color: pal.text_hint,
+    });
+    if let Some(latest) = view.update_available {
+        ctx.texts.push(TextRun {
+            x: inner_x,
+            y: update_tip_y,
+            width: inner_w,
+            height: (20.0 * s).round() as i32,
+            text: format!("新版本 {latest} 已可用"),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: pal.success_text,
+        });
+    }
+
+    // 三个紧凑居中图标按钮
     let actions = [
         (
             update_label,
+            w_update,
             ButtonVariant::Primary,
             update_disabled,
             ControlId::CheckUpdate,
         ),
         (
             "反馈问题",
+            w_issue,
             ButtonVariant::Secondary,
             false,
             ControlId::OpenIssue,
         ),
         (
             "开源仓库",
+            w_repo,
             ButtonVariant::Secondary,
             false,
             ControlId::OpenRepository,
         ),
     ];
-    for (index, (label, variant, disabled, id)) in actions.into_iter().enumerate() {
+    let mut bx = card_x + (card_w - total_btns_w) / 2;
+    for (index, (label, bw, variant, disabled, id)) in actions.into_iter().enumerate() {
         let rect = if compact_buttons {
-            let secondary_w = ((inner_w - button_gap) / 2).max(1);
+            let sec_gap = (10.0 * s).round() as i32;
+            let secondary_w = ((inner_w - sec_gap) / 2).max(1);
             if index == 0 {
                 PhysicalRect::new(inner_x, button_y, inner_w as u32, button_h as u32)
             } else {
                 PhysicalRect::new(
-                    inner_x + (index - 1) as i32 * (secondary_w + button_gap),
-                    button_y + button_h + button_gap,
+                    inner_x + (index - 1) as i32 * (secondary_w + sec_gap),
+                    button_y + button_h + sec_gap,
                     secondary_w as u32,
                     button_h as u32,
                 )
             }
         } else {
-            PhysicalRect::new(
-                inner_x + index as i32 * (button_w + button_gap),
-                button_y,
-                button_w as u32,
-                button_h as u32,
-            )
+            let r = PhysicalRect::new(bx, button_y, bw as u32, button_h as u32);
+            bx += bw + btn_gap;
+            r
         };
+        let hovered = ctx.hovered == Some(id);
         draw_modern_button(
             ctx.surface,
             rect,
             label,
             ButtonStyle {
                 variant,
-                hovered: ctx.hovered == Some(id),
+                hovered,
                 disabled,
             },
             pt,
             ctx.texts,
         );
-        if id == ControlId::OpenRepository {
-            if let Some(label_run) = ctx.texts.last_mut() {
-                let icon_size = (17.0 * s).round() as i32;
-                let gap = measure_text_width(" ", label_run.style, s).round() as i32;
-                let text_w = measure_text_width(label, label_run.style, s).ceil() as i32;
-                let group_w = icon_size + gap + text_w;
-                label_run.x = rect.x + (rect.width as i32 - group_w) / 2 + icon_size + gap;
-                label_run.width = text_w;
+        // 统一将图标与文字作为一个整体在按钮内居中排布
+        let icon_cx = if let Some(label_run) = ctx.texts.last_mut() {
+            let text_w = measure_text_width(label, label_run.style, s).ceil() as i32;
+            let group_w = icon_sz + btn_icon_gap + text_w;
+            let group_x = rect.x + (rect.width as i32 - group_w) / 2;
+            label_run.x = group_x + icon_sz + btn_icon_gap;
+            label_run.width = text_w;
+            label_run.align = TextAlign::Left;
+            group_x as f32 + icon_sz as f32 * 0.5
+        } else {
+            rect.x as f32 + 16.0 * s
+        };
+        let icon_cy = rect.y as f32 + rect.height as f32 * 0.5;
+        let icon_color = match (id, disabled, hovered) {
+            (ControlId::CheckUpdate, true, _) => pal.text_hint,
+            (ControlId::CheckUpdate, false, _) => WHITE,
+            (_, _, true) => pt.accent,
+            _ => pal.text,
+        };
+        match id {
+            ControlId::CheckUpdate => {
+                draw_refresh_icon(ctx.surface, icon_cx, icon_cy, icon_sz as f32, icon_color);
             }
-            let text_run = ctx.texts.last().expect("button text");
-            let icon_cx = text_run.x as f32
-                - measure_text_width(" ", text_run.style, s).round()
-                - (17.0 * s).round() * 0.5;
-            draw_github_icon(
-                ctx.surface,
-                icon_cx,
-                rect.y as f32 + rect.height as f32 * 0.5,
-                (17.0 * s).round(),
-                if ctx.hovered == Some(id) {
-                    pt.accent
-                } else {
-                    theme::palette().text
-                },
-            );
+            ControlId::OpenIssue => {
+                draw_chat_icon(ctx.surface, icon_cx, icon_cy, icon_sz as f32, icon_color);
+            }
+            ControlId::OpenRepository => {
+                draw_github_icon(ctx.surface, icon_cx, icon_cy, icon_sz as f32, icon_color);
+            }
+            _ => {}
         }
         if !disabled {
             ctx.hits.push(HitItem { id, rect });
         }
     }
 
-    // 底部由状态、更新源与配置动作组成，保留功能但降低视觉权重。
-    let footer_y = cy
-        + if compact_buttons {
-            (270.0 * s).round() as i32 + button_h * 2 + button_gap + (12.0 * s).round() as i32
-        } else {
-            (325.0 * s).round() as i32
-        };
-    let footer_x = card_x + (24.0 * s).round() as i32;
-    let footer_w = inner_w;
-    ctx.surface
-        .fill_rect(footer_x, footer_y, footer_w, 1, theme::palette().divider);
-    let status = if let Some((ok, msg, _)) = view.update_status {
-        (
-            msg.clone(),
-            if *ok {
-                theme::palette().success_text
-            } else {
-                DANGER
-            },
-        )
+    // 居中内联状态行：状态圆点 + 状态文本 + 无边框频率下拉 + 无边框更新源下拉
+    let (status_text, status_color, dot_color) = if let Some((ok, msg, _)) = view.update_status {
+        let col = if *ok { pal.success_text } else { DANGER };
+        (msg.as_str(), col, col)
     } else if view.update_installing {
-        ("正在下载并校验更新".into(), theme::palette().text_hint)
+        ("正在下载并校验更新", pal.text_hint, pt.accent)
     } else if view.update_checking {
-        ("正在检查更新".into(), theme::palette().text_hint)
+        ("正在检查更新", pal.text_hint, pt.accent)
     } else {
-        ("尚未检查更新".into(), theme::palette().text_hint)
+        ("尚未检查更新", pal.text_hint, pal.text_disabled)
     };
-    ctx.texts.push(TextRun {
-        x: footer_x,
-        y: footer_y + (9.0 * s).round() as i32,
-        width: if compact_footer {
-            footer_w
-        } else {
-            (footer_w * 55 / 100).max(120)
-        },
-        height: (24.0 * s).round() as i32,
-        text: status.0,
-        style: TextStyle::UiCaption,
-        align: TextAlign::LeftEllipsis,
-        color: status.1,
-    });
-    let source = UPDATE_SOURCE_OPTIONS
-        .iter()
-        .find(|(key, _)| *key == view.config.update_source)
-        .map(|(_, label)| *label)
-        .unwrap_or(UPDATE_SOURCE_OPTIONS[0].1);
-    let dropdown_w = if compact_footer {
-        ((footer_w - (8.0 * s).round() as i32) / 2).max(1)
-    } else {
-        (104.0 * s).round() as i32
-    };
-    let dropdown_h = (30.0 * s).round() as i32;
-    let dropdown = PhysicalRect::new(
-        footer_x + footer_w - dropdown_w,
-        footer_y + (if compact_footer { 31.0 } else { 6.0 } * s).round() as i32,
-        dropdown_w as u32,
-        dropdown_h as u32,
-    );
-    draw_modern_button(
-        ctx.surface,
-        dropdown,
-        &format!("{source} ▾"),
-        ButtonStyle {
-            variant: ButtonVariant::Secondary,
-            hovered: ctx.hovered == Some(ControlId::Dropdown(DropdownId::UpdateSource)),
-            disabled: view.update_checking || view.update_installing,
-        },
-        pt,
-        ctx.texts,
-    );
-    if !view.update_checking && !view.update_installing {
-        ctx.hits.push(HitItem {
-            id: ControlId::Dropdown(DropdownId::UpdateSource),
-            rect: dropdown,
-        });
-    }
-    let auto_w = if compact_footer {
-        dropdown_w
-    } else {
-        (92.0 * s).round() as i32
-    };
-    let auto_rect = PhysicalRect::new(
-        if compact_footer {
-            footer_x
-        } else {
-            dropdown.x - auto_w - (8.0 * s).round() as i32
-        },
-        dropdown.y,
-        auto_w as u32,
-        dropdown_h as u32,
-    );
     let interval_label = UPDATE_INTERVAL_OPTIONS
         .iter()
         .find(|(key, _)| *key == view.config.update_check_interval)
         .map(|(_, label)| *label)
         .unwrap_or("每天");
-    draw_modern_button(
-        ctx.surface,
-        auto_rect,
-        &format!("{interval_label} ▾"),
-        ButtonStyle {
-            variant: ButtonVariant::Secondary,
-            hovered: ctx.hovered == Some(ControlId::Dropdown(DropdownId::UpdateInterval)),
-            disabled: false,
-        },
-        pt,
-        ctx.texts,
-    );
-    ctx.hits.push(HitItem {
-        id: ControlId::Dropdown(DropdownId::UpdateInterval),
-        rect: auto_rect,
+    let source_label = UPDATE_SOURCE_OPTIONS
+        .iter()
+        .find(|(key, _)| *key == view.config.update_source)
+        .map(|(_, label)| *label)
+        .unwrap_or(UPDATE_SOURCE_OPTIONS[0].1);
+
+    let dot_d = (6.0 * s).round().max(4.0);
+    let dot_gap = (6.0 * s).round() as i32;
+    let item_gap = (12.0 * s).round() as i32;
+    let chev_space = (14.0 * s).round() as i32;
+    let pill_pad_x = (8.0 * s).round() as i32;
+    let status_tw = (measure_text_width(status_text, TextStyle::UiCaption, s).ceil() as i32)
+        .min((inner_w / 2).max((120.0 * s).round() as i32));
+    let interval_tw = measure_text_width(interval_label, TextStyle::UiCaption, s).ceil() as i32;
+    let source_tw = measure_text_width(source_label, TextStyle::UiCaption, s).ceil() as i32;
+    let interval_w = interval_tw + chev_space + pill_pad_x * 2;
+    let source_w = source_tw + chev_space + pill_pad_x * 2;
+    let total_status_w = dot_d as i32
+        + dot_gap
+        + status_tw
+        + item_gap
+        + interval_w
+        + (4.0 * s).round() as i32
+        + source_w;
+    let sx0 = card_x + (card_w - total_status_w.min(inner_w)) / 2;
+
+    let status_cy = status_row_y as f32 + status_row_h as f32 * 0.5;
+    ctx.surface
+        .fill_circle(sx0 as f32 + dot_d * 0.5, status_cy, dot_d * 0.5, dot_color);
+    let text_x = sx0 + dot_d as i32 + dot_gap;
+    ctx.texts.push(TextRun {
+        x: text_x,
+        y: status_row_y,
+        width: status_tw,
+        height: status_row_h,
+        text: status_text.into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::LeftEllipsis,
+        color: status_color,
     });
-    if view.update_installing {
+
+    let draw_inline_dropdown = |ctx: &mut PageCtx<'_, '_>,
+                                dx: i32,
+                                dw: i32,
+                                tw: i32,
+                                label: &str,
+                                id: DropdownId,
+                                disabled: bool| {
+        let rc = PhysicalRect::new(dx, status_row_y, dw as u32, status_row_h as u32);
+        let ctrl_id = ControlId::Dropdown(id);
+        let hovered = !disabled && ctx.hovered == Some(ctrl_id);
+        if hovered {
+            ctx.surface.fill_rounded_rect(rc, 6.0 * s, pal.hover);
+        }
+        ctx.texts.push(TextRun {
+            x: rc.x + pill_pad_x,
+            y: rc.y,
+            width: tw,
+            height: rc.height as i32,
+            text: label.into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Left,
+            color: if disabled {
+                pal.text_disabled
+            } else if hovered {
+                pal.accent_text
+            } else {
+                pal.text_muted
+            },
+        });
+        let chev_cx = (rc.x + pill_pad_x + tw) as f32 + (8.0 * s);
+        let chev_cy = rc.y as f32 + rc.height as f32 * 0.5;
+        draw_chevron(ctx.surface, chev_cx, chev_cy, s * 0.72, false);
+        if !disabled {
+            ctx.hits.push(HitItem {
+                id: ctrl_id,
+                rect: rc,
+            });
+        }
+    };
+
+    let interval_x = text_x + status_tw + item_gap;
+    draw_inline_dropdown(
+        ctx,
+        interval_x,
+        interval_w,
+        interval_tw,
+        interval_label,
+        DropdownId::UpdateInterval,
+        false,
+    );
+    let source_x = interval_x + interval_w + (4.0 * s).round() as i32;
+    draw_inline_dropdown(
+        ctx,
+        source_x,
+        source_w,
+        source_tw,
+        source_label,
+        DropdownId::UpdateSource,
+        update_disabled,
+    );
+
+    if show_progress {
         if let Some(progress) = view.download_progress {
-            let bar_y = footer_y + (38.0 * s).round() as i32;
-            let bar_w = footer_w;
+            let bar_w = ((280.0 * s).round() as i32).min(inner_w).max(60);
+            let bar_x = card_x + (card_w - bar_w) / 2;
             let bar_h = (3.0 * s).round().max(2.0) as u32;
             ctx.surface.fill_rounded_rect(
-                PhysicalRect::new(footer_x, bar_y, bar_w as u32, bar_h),
-                bar_h as f32 / 2.0,
-                theme::palette().divider,
+                PhysicalRect::new(bar_x, progress_y, bar_w as u32, bar_h),
+                bar_h as f32 * 0.5,
+                pal.divider,
             );
             if let Some(total) = progress.total {
                 let filled = (bar_w as u64 * progress.received.min(total) / total.max(1)) as u32;
                 if filled > 0 {
                     ctx.surface.fill_rounded_rect(
-                        PhysicalRect::new(footer_x, bar_y, filled, bar_h),
-                        bar_h as f32 / 2.0,
+                        PhysicalRect::new(bar_x, progress_y, filled, bar_h),
+                        bar_h as f32 * 0.5,
                         pt.accent,
                     );
                 }
@@ -1753,66 +2299,119 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
                 let moving_w = (bar_w / 4).max(18) as u32;
                 let travel = (bar_w as u32 - moving_w).max(1) as u64;
                 let phase = progress.received / (64 * 1024) % (travel * 2);
-                let x = footer_x + phase.min(travel).min(travel * 2 - phase) as i32;
+                let x = bar_x + phase.min(travel).min(travel * 2 - phase) as i32;
                 ctx.surface.fill_rounded_rect(
-                    PhysicalRect::new(x, bar_y, moving_w, bar_h),
-                    bar_h as f32 / 2.0,
+                    PhysicalRect::new(x, progress_y, moving_w, bar_h),
+                    bar_h as f32 * 0.5,
                     pt.accent,
                 );
             }
         }
     }
 
-    let links = [
-        ("打开目录", 88, ControlId::OpenConfigDir),
-        ("导出日志", 88, ControlId::ExportLog),
-    ];
-    let link_y = footer_y + (if compact_footer { 69.0 } else { 45.0 } * s).round() as i32;
-    let mut link_x = footer_x;
-    for (index, (label, width, id)) in links.into_iter().enumerate() {
-        let w = if compact_links {
-            ((footer_w - (10.0 * s).round() as i32) / 2).max(1)
-        } else {
-            (width as f32 * s).round() as i32
-        };
-        let link_rect = if compact_links {
-            let row = index as i32 / 2;
-            let col = index as i32 % 2;
-            PhysicalRect::new(
-                footer_x + col * (w + (10.0 * s).round() as i32),
-                link_y + row * (24.0 * s).round() as i32,
-                w as u32,
-                (24.0 * s).round() as u32,
-            )
-        } else {
-            PhysicalRect::new(link_x, link_y, w as u32, (24.0 * s).round() as u32)
-        };
+    // 底部分隔线与极简页脚（遵循边界：不重复放导入/导出/配置路径）
+    ctx.surface
+        .fill_rect(inner_x, divider_y, inner_w, 1, pal.divider);
+
+    let line_h = (24.0 * s).round() as i32;
+    let sep_tw = measure_text_width("·", TextStyle::UiCaption, s).ceil() as i32;
+    let sep_pad = (8.0 * s).round() as i32;
+    let mut lx = inner_x;
+
+    let copyright_text = "© RustPin 开源项目";
+    let copyright_w = measure_text_width(copyright_text, TextStyle::UiCaption, s).ceil() as i32;
+    ctx.texts.push(TextRun {
+        x: lx,
+        y: footer_y,
+        width: copyright_w,
+        height: line_h,
+        text: copyright_text.into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::Left,
+        color: pal.text_hint,
+    });
+    lx += copyright_w;
+
+    for (label, id) in [
+        ("导出日志", ControlId::ExportLog),
+        ("更新日志", ControlId::OpenReleases),
+    ] {
         ctx.texts.push(TextRun {
-            x: link_rect.x,
-            y: link_rect.y,
-            width: link_rect.width as i32,
-            height: link_rect.height as i32,
+            x: lx + sep_pad,
+            y: footer_y,
+            width: sep_tw,
+            height: line_h,
+            text: "·".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: pal.text_disabled,
+        });
+        lx += sep_pad + sep_tw + sep_pad;
+        let tw = measure_text_width(label, TextStyle::UiCaption, s).ceil() as i32;
+        let rect = PhysicalRect::new(lx, footer_y, tw as u32, line_h as u32);
+        let hovered = ctx.hovered == Some(id);
+        ctx.texts.push(TextRun {
+            x: rect.x,
+            y: rect.y,
+            width: tw,
+            height: line_h,
             text: label.into(),
             style: TextStyle::UiCaption,
             align: TextAlign::Left,
-            color: theme::palette().text_hint,
+            color: if hovered {
+                pal.accent_text
+            } else {
+                pal.text_hint
+            },
         });
-        ctx.hits.push(HitItem {
-            id,
-            rect: link_rect,
-        });
-        link_x += w + (10.0 * s).round() as i32;
+        ctx.hits.push(HitItem { id, rect });
+        lx += tw;
     }
 
-    let footer_bottom = footer_y
-        + (if compact_footer { 98.0 } else { 74.0 } * s).round() as i32
-        + if compact_links {
-            (24.0 * s).round() as i32
-        } else {
-            0
-        };
-    if footer_bottom > card.bottom() {
-        return footer_bottom + (10.0 * s).round() as i32;
-    }
+    // 右侧「用户交流」外链
+    let comm_label = "用户交流";
+    let comm_tw = measure_text_width(comm_label, TextStyle::UiCaption, s).ceil() as i32;
+    let ext_icon_sz = (12.0 * s).round() as i32;
+    let ext_gap = (4.0 * s).round() as i32;
+    let comm_w = comm_tw + ext_gap + ext_icon_sz;
+    let comm_y = if compact_footer {
+        footer_y + (26.0 * s).round() as i32
+    } else {
+        footer_y
+    };
+    let comm_x = if compact_footer {
+        inner_x
+    } else {
+        inner_x + inner_w - comm_w
+    };
+    let comm_rect = PhysicalRect::new(comm_x, comm_y, comm_w as u32, line_h as u32);
+    let comm_hovered = ctx.hovered == Some(ControlId::OpenCommunity);
+    let comm_color = if comm_hovered {
+        pal.accent_text
+    } else {
+        pal.text_hint
+    };
+    ctx.texts.push(TextRun {
+        x: comm_rect.x,
+        y: comm_rect.y,
+        width: comm_tw,
+        height: line_h,
+        text: comm_label.into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::Left,
+        color: comm_color,
+    });
+    draw_external_link_icon(
+        ctx.surface,
+        (comm_rect.x + comm_tw + ext_gap) as f32 + ext_icon_sz as f32 * 0.5,
+        comm_rect.y as f32 + line_h as f32 * 0.5,
+        ext_icon_sz as f32,
+        comm_color,
+    );
+    ctx.hits.push(HitItem {
+        id: ControlId::OpenCommunity,
+        rect: comm_rect,
+    });
+
     card.bottom() + (20.0 * s).round() as i32
 }

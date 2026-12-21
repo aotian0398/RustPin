@@ -1027,7 +1027,6 @@ pub(crate) enum SettingsIconKind {
     Save,
     Ocr,
     Shortcuts,
-    ConfigMigration,
     About,
 }
 
@@ -1087,18 +1086,6 @@ pub(crate) fn draw_settings_icon(
         }
         SettingsIconKind::Shortcuts => {
             draw_keyboard_icon(surface, cx, cy, box_px, color);
-        }
-        SettingsIconKind::ConfigMigration => {
-            // 双向配置导入/导出箭头（上向右、下向左），视觉体量与侧栏其余图标统一。
-            rasterize_sdf(surface, cx, cy, box_px, color, |p| {
-                let mut d = sd_segment(p, Vec2::new(4.8, 7.8), Vec2::new(19.2, 7.8));
-                d = d.min(sd_segment(p, Vec2::new(15.6, 4.8), Vec2::new(19.2, 7.8)));
-                d = d.min(sd_segment(p, Vec2::new(15.6, 10.8), Vec2::new(19.2, 7.8)));
-                d = d.min(sd_segment(p, Vec2::new(4.8, 16.2), Vec2::new(19.2, 16.2)));
-                d = d.min(sd_segment(p, Vec2::new(8.4, 13.2), Vec2::new(4.8, 16.2)));
-                d = d.min(sd_segment(p, Vec2::new(8.4, 19.2), Vec2::new(4.8, 16.2)));
-                d - hs
-            });
         }
         SettingsIconKind::About => {
             rasterize_sdf(surface, cx, cy, box_px, color, |p| {
@@ -1287,6 +1274,95 @@ pub(crate) fn draw_redo_icon(
         d = d.min(sd_segment(p, Vec2::new(15.2, 13.2), tip));
         d = d.min(sd_arc(p, Vec2::new(9.8, 13.9), 4.7, FRAC_PI_2, PI));
         d = d.min(sd_segment(p, Vec2::new(9.8, 18.6), Vec2::new(15.8, 18.6)));
+        d - hs
+    });
+}
+
+/// 设置中心：刷新 / 检查更新 / 重置环形箭头图标。
+pub(crate) fn draw_refresh_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+) {
+    let hs = stroke_half(box_px, 1.9);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let c = Vec2::new(12.0, 12.0);
+        let r = 7.2;
+        // 从右下 0.65 顺时针绕底、左、顶回到右上 -0.50（弧长 2π - 1.15）。
+        let arc = sd_arc(p, c, r, 0.65, 2.0 * PI - 1.15);
+        let tip = Vec2::new(12.0 + r * (-0.50_f32).cos(), 12.0 + r * (-0.50_f32).sin());
+        let head =
+            sd_segment(p, tip, Vec2::new(18.5, 4.9)).min(sd_segment(p, tip, Vec2::new(14.7, 8.6)));
+        arc.min(head) - hs
+    });
+}
+
+/// 设置中心：反馈问题圆角对话气泡图标。
+pub(crate) fn draw_chat_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+) {
+    let hs = stroke_half(box_px, 1.85);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let r = 2.2;
+        let lo_x = 4.6;
+        let hi_x = 19.4;
+        let lo_y = 5.2;
+        let hi_y = 16.4;
+        let mut d = f32::INFINITY;
+        // 顶边与两侧
+        d = d.min(sd_segment(
+            p,
+            Vec2::new(lo_x + r, lo_y),
+            Vec2::new(hi_x - r, lo_y),
+        ));
+        d = d.min(sd_segment(
+            p,
+            Vec2::new(lo_x, lo_y + r),
+            Vec2::new(lo_x, hi_y - r),
+        ));
+        d = d.min(sd_segment(
+            p,
+            Vec2::new(hi_x, lo_y + r),
+            Vec2::new(hi_x, hi_y - r),
+        ));
+        // 底边（在 x=8.0..11.6 处开口给尾巴）
+        d = d.min(sd_segment(
+            p,
+            Vec2::new(lo_x + r, hi_y),
+            Vec2::new(8.0, hi_y),
+        ));
+        d = d.min(sd_segment(
+            p,
+            Vec2::new(11.6, hi_y),
+            Vec2::new(hi_x - r, hi_y),
+        ));
+        // 四角圆弧
+        d = d.min(sd_arc(p, Vec2::new(lo_x + r, lo_y + r), r, PI, FRAC_PI_2));
+        d = d.min(sd_arc(
+            p,
+            Vec2::new(hi_x - r, lo_y + r),
+            r,
+            -FRAC_PI_2,
+            FRAC_PI_2,
+        ));
+        d = d.min(sd_arc(p, Vec2::new(hi_x - r, hi_y - r), r, 0.0, FRAC_PI_2));
+        d = d.min(sd_arc(
+            p,
+            Vec2::new(lo_x + r, hi_y - r),
+            r,
+            FRAC_PI_2,
+            FRAC_PI_2,
+        ));
+        // 左下角尖尾
+        let tip = Vec2::new(6.2, 19.6);
+        d = d.min(sd_segment(p, Vec2::new(8.0, hi_y), tip));
+        d = d.min(sd_segment(p, Vec2::new(11.6, hi_y), tip));
         d - hs
     });
 }
@@ -1981,16 +2057,6 @@ mod tests {
                     TOOLBAR_ICON,
                 )
             }),
-            ("settings_config_migration", |s| {
-                draw_settings_icon(
-                    s,
-                    SettingsIconKind::ConfigMigration,
-                    24.0,
-                    24.0,
-                    1.5,
-                    TOOLBAR_ICON,
-                )
-            }),
             ("folder", |s| {
                 draw_folder_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
             }),
@@ -2093,6 +2159,12 @@ mod tests {
             ("qr", |s| draw_qr_icon(s, 24.0, 24.0, 22.0, ACCENT)),
             ("external_link", |s| {
                 draw_external_link_icon(s, 24.0, 24.0, 20.0, ACCENT)
+            }),
+            ("refresh", |s| {
+                draw_refresh_icon(s, 24.0, 24.0, 20.0, ACCENT)
+            }),
+            ("chat", |s| {
+                draw_chat_icon(s, 24.0, 24.0, 20.0, TOOLBAR_ICON)
             }),
         ];
 

@@ -545,6 +545,19 @@ pub(super) fn draw_overlay_layer(
         align: TextAlign::Left,
         color: pal.text,
     });
+    // 标题下方精致短蓝色装饰指示条（贴合现代设置面板层次感）。
+    let bar_w = (20.0 * s).round().max(14.0) as u32;
+    let bar_h = (3.0 * s).round().max(2.0) as u32;
+    overlay_surface.fill_rounded_rect(
+        PhysicalRect::new(
+            snap.content_x,
+            title_y + title_h - (2.0 * s).round() as i32,
+            bar_w,
+            bar_h,
+        ),
+        bar_h as f32 * 0.5,
+        pt.accent,
+    );
     if let Some((kind, notice)) = snap.saved_notice.as_ref() {
         let nw = (268.0 * s).round().min(snap.content_w as f32 * 0.56) as i32;
         let nh = (28.0 * s).round() as i32;

@@ -29,7 +29,6 @@ mod update_schedule;
 mod updater;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rustpin_capture::capture_desktop;
@@ -353,7 +352,7 @@ impl AppController {
             error!("failed to record capture history: {err}");
         }
         if auto_save && self.config.auto_save {
-            let dir = PathBuf::from(&self.config.save_dir);
+            let dir = AppConfig::pictures_dir();
             if std::fs::create_dir_all(&dir).is_ok() {
                 let path = dir.join(self.config.format_auto_save_filename());
                 if let Ok(bytes) = frame.encode_png() {

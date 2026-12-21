@@ -170,9 +170,9 @@ fn build_record_save_path(format: RecordFormat) -> PathBuf {
     };
     let filename = format!("{prefix}_Record_{stamp}.{}", format.extension());
 
-    let configured_dir = PathBuf::from(&cfg.save_dir);
-    if !cfg.save_dir.trim().is_empty() && std::fs::create_dir_all(&configured_dir).is_ok() {
-        return configured_dir.join(filename);
+    let pictures_dir = AppConfig::pictures_dir();
+    if std::fs::create_dir_all(&pictures_dir).is_ok() {
+        return pictures_dir.join(filename);
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let pics = PathBuf::from(&profile).join("Pictures");

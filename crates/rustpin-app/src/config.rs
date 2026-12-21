@@ -13,12 +13,6 @@ use rustpin_ocr::{
 use rustpin_platform::{
     local_datetime_stamp, parse_hotkey, DEFAULT_CAPTURE_HOTKEY, MAX_EXTRA_CAPTURE_HOTKEYS,
 };
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-};
 
 use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, COLOR_PALETTE,
@@ -28,8 +22,7 @@ use crate::theme;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "RustPin";
-const DATA_DIR_REG_SUBKEY: PCWSTR = w!("Software\\RustPin");
-const DATA_DIR_REG_VALUE: PCWSTR = w!("DataDir");
+const DATA_DIR_POINTER_FILE: &str = ".data_dir";
 
 static ACTIVE_DATA_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
 
@@ -260,9 +253,29 @@ impl AppConfig {
         Self::app_data_dir().join("config.toml")
     }
 
+    /// 截图自动保存与录屏成品输出目录（统一派生自 `<DataDir>\pictures`，不可单独更改）。
+    pub fn pictures_dir() -> PathBuf {
+        Self::app_data_dir().join("pictures")
+    }
+
+    /// PP-OCR 模型目录（统一派生自 `<DataDir>\models\ppocr\v6\<size>`）。
+    pub fn pp_ocr_models_dir(size: &str) -> PathBuf {
+        let normalized = if size.eq_ignore_ascii_case("medium") {
+            "medium"
+        } else {
+            "small"
+        };
+        Self::app_data_dir()
+            .join("models")
+            .join("ppocr")
+            .join("v6")
+            .join(normalized)
+    }
+
     /// 切换配置与数据根目录（传入 `None` 表示恢复默认的 `%APPDATA%\RustPin`）。
     ///
-    /// - 若目标目录尚无 `config.toml`，会自动迁移当前 `config.toml`、`history/` 与 `error.log` 并清理旧目录残留；
+    /// - 采用 `%APPDATA%\RustPin\.data_dir` 纯文本指针记录自定义路径，不再写入注册表；
+    /// - 若目标目录尚无 `config.toml`，会自动迁移 `config.toml`、`error.log`、`history/`、`models/` 与 `pictures/`；
     /// - 若目标目录已存在 `config.toml`，则直接切换并加载目标目录配置，避免覆盖已有备份。
     pub fn change_data_dir(
         current: &Self,
@@ -290,14 +303,17 @@ impl AppConfig {
         let used_existing =
             migrate_data_dir_files(&old_dir, &new_dir).map_err(|e| format!("迁移目录失败：{e}"))?;
 
-        let custom_reg =
+        let custom_ptr =
             if normalize_dir_key(&new_dir) == normalize_dir_key(&Self::default_app_data_dir()) {
                 None
             } else {
                 Some(new_dir.as_path())
             };
-        write_custom_data_dir_to_registry(custom_reg)
-            .map_err(|e| format!("保存数据目录路径失败：{e}"))?;
+        write_data_dir_pointer(
+            &Self::default_app_data_dir().join(DATA_DIR_POINTER_FILE),
+            custom_ptr,
+        )
+        .map_err(|e| format!("保存数据目录指针失败：{e}"))?;
 
         let lock = ACTIVE_DATA_DIR.get_or_init(|| RwLock::new(new_dir.clone()));
         if let Ok(mut guard) = lock.write() {
@@ -437,7 +453,7 @@ impl AppConfig {
             },
             windows: WindowsOcrConfig::default(),
             pp_ocr: PpOcrConfig {
-                model_dir: opt_path(&self.pp_ocr_models),
+                model_dir: Some(Self::pp_ocr_models_dir(&self.pp_ocr_model_size)),
                 model_size: self.pp_ocr_model_size.clone(),
                 ..PpOcrConfig::default()
             },
@@ -1151,125 +1167,65 @@ fn normalize_dir_key(path: &Path) -> String {
 }
 
 fn resolve_initial_data_dir() -> PathBuf {
-    if let Some(custom) = read_custom_data_dir_from_registry() {
-        if !custom.as_os_str().is_empty() {
-            return custom;
+    if let Ok(env_dir) = std::env::var("RUSTPIN_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
+    }
+    let pointer = AppConfig::default_app_data_dir().join(DATA_DIR_POINTER_FILE);
+    if let Some(custom) = read_data_dir_pointer(&pointer) {
+        return custom;
     }
     AppConfig::default_app_data_dir()
 }
 
-fn read_custom_data_dir_from_registry() -> Option<PathBuf> {
-    unsafe {
-        let mut bytes: u32 = 0;
-        let status = RegGetValueW(
-            HKEY_CURRENT_USER,
-            DATA_DIR_REG_SUBKEY,
-            DATA_DIR_REG_VALUE,
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            Some(&mut bytes),
-        );
-        if status != ERROR_SUCCESS || bytes < 2 {
-            return None;
+fn read_data_dir_pointer(pointer_path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(pointer_path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+fn write_data_dir_pointer(pointer_path: &Path, target: Option<&Path>) -> std::io::Result<()> {
+    match target {
+        Some(dir) => {
+            if let Some(parent) = pointer_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(pointer_path, dir.to_string_lossy().as_bytes())
         }
-        let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
-        let mut actual_bytes = (buf.len() * 2) as u32;
-        let status = RegGetValueW(
-            HKEY_CURRENT_USER,
-            DATA_DIR_REG_SUBKEY,
-            DATA_DIR_REG_VALUE,
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut actual_bytes),
-        );
-        if status != ERROR_SUCCESS {
-            return None;
+        None => {
+            if pointer_path.exists() {
+                fs::remove_file(pointer_path)?;
+            }
+            Ok(())
         }
-        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let val = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
-        (!val.is_empty()).then(|| PathBuf::from(val))
     }
 }
 
-fn write_custom_data_dir_to_registry(path: Option<&Path>) -> std::io::Result<()> {
-    unsafe {
-        match path {
-            Some(dir) => {
-                let mut hkey = HKEY::default();
-                let status = RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    DATA_DIR_REG_SUBKEY,
-                    0,
-                    None,
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE,
-                    None,
-                    &mut hkey,
-                    None,
-                );
-                if status != ERROR_SUCCESS {
-                    return Err(std::io::Error::other(format!(
-                        "RegCreateKeyExW failed: {:?}",
-                        status
-                    )));
-                }
-                let wide: Vec<u16> = dir
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
-                let set_status = RegSetValueExW(hkey, DATA_DIR_REG_VALUE, 0, REG_SZ, Some(bytes));
-                let _ = RegCloseKey(hkey);
-                if set_status != ERROR_SUCCESS {
-                    return Err(std::io::Error::other(format!(
-                        "RegSetValueExW failed: {:?}",
-                        set_status
-                    )));
-                }
-            }
-            None => {
-                let mut hkey = HKEY::default();
-                let open_status = RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    DATA_DIR_REG_SUBKEY,
-                    0,
-                    KEY_SET_VALUE,
-                    &mut hkey,
-                );
-                if open_status == ERROR_FILE_NOT_FOUND || open_status == ERROR_PATH_NOT_FOUND {
-                    return Ok(());
-                }
-                if open_status != ERROR_SUCCESS {
-                    return Err(std::io::Error::other(format!(
-                        "RegOpenKeyExW failed: {:?}",
-                        open_status
-                    )));
-                }
-                let del_status = RegDeleteValueW(hkey, DATA_DIR_REG_VALUE);
-                let _ = RegCloseKey(hkey);
-                if del_status != ERROR_SUCCESS
-                    && del_status != ERROR_FILE_NOT_FOUND
-                    && del_status != ERROR_PATH_NOT_FOUND
-                {
-                    return Err(std::io::Error::other(format!(
-                        "RegDeleteValueW failed: {:?}",
-                        del_status
-                    )));
-                }
-            }
+fn copy_dir_recursive(src: &Path, dst: &Path, skip_dir: &Path) -> std::io::Result<()> {
+    let skip_key = normalize_dir_key(skip_dir);
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() && normalize_dir_key(&path) == skip_key {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target, skip_dir)?;
+        } else if path.is_file() {
+            fs::copy(&path, &target)?;
         }
     }
     Ok(())
 }
 
-/// 将 `old_dir` 下的 `config.toml`、`history/` 与 `error.log` 迁移到 `new_dir`。
+/// 将 `old_dir` 下的 `config.toml`、`error.log`、`history/`、`models/` 与 `pictures/` 一并迁移到 `new_dir`。
 ///
 /// 返回 `Ok(true)` 表示目标目录已存在 `config.toml`（直接切换而不覆盖原有备份）；
-/// 返回 `Ok(false)` 表示已完成迁移并清理旧目录文件。
+/// 返回 `Ok(false)` 表示已完成迁移并清理旧目录数据（保留 `.data_dir` 引导指针文件）。
 fn migrate_data_dir_files(old_dir: &Path, new_dir: &Path) -> std::io::Result<bool> {
     fs::create_dir_all(new_dir)?;
     // 校验目标目录可写权限后再执行迁移，避免切换后无法保存配置与历史截图
@@ -1334,6 +1290,20 @@ fn migrate_data_dir_files(old_dir: &Path, new_dir: &Path) -> std::io::Result<boo
         let _ = fs::remove_dir_all(&old_hist);
     }
 
+    // 一并递归迁移 models/ 与 pictures/；跳过目标目录本身避免子目录套娃递归。
+    for sub in ["models", "pictures"] {
+        let old_sub = old_dir.join(sub);
+        let new_sub = new_dir.join(sub);
+        if old_sub.is_dir() && normalize_dir_key(&old_sub) != normalize_dir_key(&new_sub) {
+            copy_dir_recursive(&old_sub, &new_sub, new_dir)?;
+            let new_key = normalize_dir_key(new_dir);
+            let old_key = normalize_dir_key(&old_sub);
+            if !new_key.starts_with(&old_key) {
+                let _ = fs::remove_dir_all(&old_sub);
+            }
+        }
+    }
+
     let _ = fs::remove_file(&old_cfg);
     let _ = fs::remove_file(&old_log);
     let _ = fs::remove_dir(old_dir);
@@ -1373,11 +1343,7 @@ pub fn apply_auto_start(enabled: bool) -> std::io::Result<()> {
 }
 
 fn default_save_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let pics = PathBuf::from(&profile).join("Pictures").join("RustPin");
-        return pics;
-    }
-    PathBuf::from("RustPinCaptures")
+    AppConfig::default_app_data_dir().join("pictures")
 }
 
 fn escape_toml(s: &str) -> String {
@@ -1776,6 +1742,74 @@ mod tests {
                 .to_string()
         ));
         assert!(!old_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn data_dir_pointer_roundtrip_and_clear() {
+        let base = std::env::temp_dir().join(format!(
+            "rustpin_ptr_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ptr = base.join(DATA_DIR_POINTER_FILE);
+        assert_eq!(read_data_dir_pointer(&ptr), None);
+        let custom = base.join("custom_root");
+        write_data_dir_pointer(&ptr, Some(&custom)).unwrap();
+        assert_eq!(read_data_dir_pointer(&ptr), Some(custom));
+        write_data_dir_pointer(&ptr, None).unwrap();
+        assert_eq!(read_data_dir_pointer(&ptr), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_data_dir_moves_models_and_pictures_too() {
+        let base = std::env::temp_dir().join(format!(
+            "rustpin_migrate_all_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        fs::create_dir_all(
+            old_dir
+                .join("models")
+                .join("ppocr")
+                .join("v6")
+                .join("small"),
+        )
+        .unwrap();
+        fs::create_dir_all(old_dir.join("pictures")).unwrap();
+        fs::write(old_dir.join("config.toml"), "auto_save = true\n").unwrap();
+        fs::write(
+            old_dir
+                .join("models")
+                .join("ppocr")
+                .join("v6")
+                .join("small")
+                .join("det.onnx"),
+            b"model",
+        )
+        .unwrap();
+        fs::write(old_dir.join("pictures").join("cap.png"), b"img").unwrap();
+
+        let used_existing = migrate_data_dir_files(&old_dir, &new_dir).unwrap();
+        assert!(!used_existing);
+        assert!(new_dir
+            .join("models")
+            .join("ppocr")
+            .join("v6")
+            .join("small")
+            .join("det.onnx")
+            .is_file());
+        assert!(new_dir.join("pictures").join("cap.png").is_file());
+        assert!(!old_dir.join("models").exists());
+        assert!(!old_dir.join("pictures").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

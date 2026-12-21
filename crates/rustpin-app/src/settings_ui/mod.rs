@@ -4,7 +4,7 @@
 //! - `mod.rs`：窗口生命周期、Win32 消息循环、滚动条拖拽、热键录制、定时器（提示淡出与重置二次确认）、
 //!   模态文件/目录浏览与配置导入导出调度，以及单行原生 `EDIT` 子类化；
 //! - [`controls`]：复选框/下拉/输入框/只读路径预览公共表单控件、吸顶标题栏、现代半透明滚动条与下拉浮层绘制；
-//! - [`pages`]：8 个侧边栏分页（系统、截图与贴图、标注、保存、文字识别、快捷键、配置迁移、关于）的内容布局与绘制。
+//! - [`pages`]：7 个侧边栏分页（系统、截图与贴图、标注、保存、文字识别、快捷键、关于）的内容布局与绘制。
 
 mod controls;
 mod pages;
@@ -52,14 +52,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::canvas::COLOR_PALETTE;
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig, DataDirSwitchOutcome};
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, apply_window_theme, blit_surface_with_pipeline,
+    apply_cursor, apply_window_app_icon, apply_window_theme, blit_surface_with_overlay,
     draw_modern_button, mouse_point, panel_theme_for_config, rgba_to_colorref, track_mouse_leave,
     window_scale_factor, ButtonStyle, ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
-use crate::icons::{draw_settings_icon, SettingsIconKind};
+use crate::icons::{draw_app_icon, draw_refresh_icon, draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{self, WHITE};
+use crate::theme;
 use crate::updater::{
     cached_available_update, check_latest_release, download_and_install,
     set_cached_available_update, sync_cached_from_check_result, DownloadProgress, ReleaseCheck,
@@ -80,10 +80,8 @@ const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EC_LEFTMARGIN: usize = 0x0001;
 const EC_RIGHTMARGIN: usize = 0x0002;
-const TAB_ANIM_MS: u64 = 210;
 const DROPDOWN_ANIM_MS: u64 = 155;
 const ANIM_TICK_MS: u32 = 10;
-const TAB_PILL_DAMP_SPEED: f32 = 22.0;
 const SCROLL_DAMP_SPEED: f32 = 17.5;
 const TIMER_NOTICE_HIDE: usize = 101;
 const TIMER_RESET_CONFIRM: usize = 102;
@@ -211,19 +209,17 @@ pub(super) enum SettingsTab {
     Save,
     Ocr,
     Shortcuts,
-    ConfigMigration,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::System,
         Self::Capture,
         Self::Annotation,
         Self::Save,
         Self::Ocr,
         Self::Shortcuts,
-        Self::ConfigMigration,
         Self::About,
     ];
 
@@ -235,7 +231,6 @@ impl SettingsTab {
             Self::Save => "保存",
             Self::Ocr => "文字识别",
             Self::Shortcuts => "快捷键",
-            Self::ConfigMigration => "配置迁移",
             Self::About => "关于",
         }
     }
@@ -272,11 +267,9 @@ pub(super) enum InputId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathField {
-    SaveDir,
-    LocalOcrBridge,
-    LocalOcrExe,
-    LocalOcrDir,
-    PpOcrModels,
+    Bridge,
+    Exe,
+    Dir,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -331,8 +324,11 @@ pub(super) enum ControlId {
     ExportLog,
     OpenConfigDir,
     OpenSaveDir,
+    OpenPpOcrModelsDir,
     OpenRepository,
     OpenIssue,
+    OpenReleases,
+    OpenCommunity,
     AutoDetectLocalOcr,
     TestAiOcr,
     CheckUpdate,
@@ -353,11 +349,9 @@ fn input_field_mut(cfg: &mut AppConfig, id: InputId) -> &mut String {
 
 fn path_field_mut(cfg: &mut AppConfig, field: PathField) -> &mut String {
     match field {
-        PathField::SaveDir => &mut cfg.save_dir,
-        PathField::LocalOcrBridge => &mut cfg.local_ocr_bridge,
-        PathField::LocalOcrExe => &mut cfg.local_ocr_exe,
-        PathField::LocalOcrDir => &mut cfg.local_ocr_dir,
-        PathField::PpOcrModels => &mut cfg.pp_ocr_models,
+        PathField::Bridge => &mut cfg.local_ocr_bridge,
+        PathField::Exe => &mut cfg.local_ocr_exe,
+        PathField::Dir => &mut cfg.local_ocr_dir,
     }
 }
 
@@ -408,15 +402,6 @@ struct SettingsState {
     active_hotkeys: ActiveHotkeys,
     recording_hotkey: Option<HotkeyTarget>,
     tab: SettingsTab,
-    /// 连续浮点指示胶囊位置（阻尼追随目标分页，连点 A→B→C 绝不回跳）。
-    tab_indicator_pos: f32,
-    tab_anim_start: Option<Instant>,
-    /// 切页前右侧内容区像素快照（含 DirectWrite 文本），用于 Crossfade 淡出过渡。
-    tab_prev_snapshot: Vec<u8>,
-    tab_prev_size: (i32, i32),
-    /// 上一次已完成渲染的右侧内容区像素快照（随时可供下次切页零开销捕获）。
-    last_content_snapshot: Vec<u8>,
-    last_content_size: (i32, i32),
     scroll_y: i32,
     /// 连续浮点滚动位置与目标位置（帧率无关指数阻尼逼近，兼容触控板细粒度滚动）。
     scroll_pos: f32,
@@ -477,10 +462,6 @@ pub fn refresh_theme_if_open() {
     }
 }
 
-fn tab_index(tab: SettingsTab) -> usize {
-    SettingsTab::ALL.iter().position(|&t| t == tab).unwrap_or(0)
-}
-
 fn sync_edit_brush(st: &mut SettingsState) {
     let dark = theme::is_dark();
     if st.edit_bg_dark == dark && !st.edit_bg_brush.0.is_null() {
@@ -508,88 +489,7 @@ fn ensure_anim_timer(st: &mut SettingsState) {
 }
 
 fn has_active_animation(st: &SettingsState) -> bool {
-    let pill_dist = (tab_index(st.tab) as f32 - st.tab_indicator_pos).abs();
-    st.tab_anim_start.is_some()
-        || pill_dist > 0.004
-        || st.scroll_anim_active
-        || (st.open_dropdown.is_some() && st.dropdown_anim_start.is_some())
-}
-
-/// 在右侧内容视口上将上一页快照与当前帧做快速整数 Crossfade 混合（带轻微上浮视差）。
-fn blend_content_crossfade(
-    frame_bgra: &mut [u8],
-    frame_size: (usize, usize),
-    vp_origin: (usize, usize),
-    prev_snapshot: &[u8],
-    prev_size: (i32, i32),
-    progress: f32,
-    scale: f32,
-) {
-    let (frame_w, frame_h) = frame_size;
-    let (vp_x, vp_y) = vp_origin;
-    let (pw, ph) = (prev_size.0.max(0) as usize, prev_size.1.max(0) as usize);
-    if pw == 0 || ph == 0 || prev_snapshot.len() < pw * ph * 4 {
-        return;
-    }
-    let vp_w = frame_w.saturating_sub(vp_x).min(pw);
-    let vp_h = frame_h.saturating_sub(vp_y).min(ph);
-    if vp_w == 0 || vp_h == 0 {
-        return;
-    }
-    let eased = theme::ease_out_quint(progress);
-    // 旧页透明度随曲线平方快速衰减，避免两页文字长时间重叠发灰。
-    let old_w = (((1.0 - eased) * (1.0 - eased)) * 256.0)
-        .round()
-        .clamp(0.0, 256.0) as u32;
-    if old_w == 0 {
-        return;
-    }
-    let new_w = 256 - old_w;
-    let drift_y = (eased * 8.0 * scale).round() as usize;
-
-    for row in 0..vp_h {
-        let src_row = row + drift_y;
-        if src_row >= ph {
-            break;
-        }
-        let dst_off = ((vp_y + row) * frame_w + vp_x) * 4;
-        let src_off = (src_row * pw) * 4;
-        let byte_w = vp_w * 4;
-        let dst_slice = &mut frame_bgra[dst_off..dst_off + byte_w];
-        let src_slice = &prev_snapshot[src_off..src_off + byte_w];
-        for (d, &s) in dst_slice.iter_mut().zip(src_slice.iter()) {
-            *d = ((*d as u32 * new_w + s as u32 * old_w) >> 8) as u8;
-        }
-    }
-}
-
-/// 将当前帧右侧内容视口拷贝至缓存（供下一次切页 Crossfade 复用，包含 DirectWrite 文字）。
-fn capture_content_snapshot(
-    frame_bgra: &[u8],
-    frame_w: usize,
-    frame_h: usize,
-    vp_x: usize,
-    vp_y: usize,
-    out_buf: &mut Vec<u8>,
-    out_size: &mut (i32, i32),
-) {
-    let vp_w = frame_w.saturating_sub(vp_x);
-    let vp_h = frame_h.saturating_sub(vp_y);
-    if vp_w == 0 || vp_h == 0 {
-        *out_size = (0, 0);
-        return;
-    }
-    let need = vp_w * vp_h * 4;
-    if out_buf.len() != need {
-        out_buf.resize(need, 0);
-    }
-    let byte_w = vp_w * 4;
-    for row in 0..vp_h {
-        let src_off = ((vp_y + row) * frame_w + vp_x) * 4;
-        let dst_off = row * byte_w;
-        out_buf[dst_off..dst_off + byte_w].copy_from_slice(&frame_bgra[src_off..src_off + byte_w]);
-    }
-    *out_size = (vp_w as i32, vp_h as i32);
+    st.scroll_anim_active || (st.open_dropdown.is_some() && st.dropdown_anim_start.is_some())
 }
 
 fn notify_controller_update_state() {
@@ -875,12 +775,6 @@ fn open_settings_window_inner(
             active_hotkeys,
             recording_hotkey: None,
             tab: initial_tab.unwrap_or(SettingsTab::System),
-            tab_indicator_pos: tab_index(initial_tab.unwrap_or(SettingsTab::System)) as f32,
-            tab_anim_start: None,
-            tab_prev_snapshot: Vec::new(),
-            tab_prev_size: (0, 0),
-            last_content_snapshot: Vec::new(),
-            last_content_size: (0, 0),
             scroll_y: 0,
             scroll_pos: 0.0,
             scroll_target: 0.0,
@@ -1016,23 +910,9 @@ fn start_pp_ocr_download(hwnd: HWND, st: &mut SettingsState) {
     } else {
         "small".to_string()
     };
-    let configured_dir = PathBuf::from(st.config.pp_ocr_models.trim());
-    let should_use_default = st.config.pp_ocr_models.trim().is_empty()
-        || configured_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "small" | "medium"));
-    let model_dir = if should_use_default {
-        AppConfig::default_app_data_dir()
-            .join("models")
-            .join("ppocr")
-            .join("v6")
-            .join(&size)
-    } else {
-        configured_dir
-    };
+    let model_dir = AppConfig::pp_ocr_models_dir(&size);
     st.config.pp_ocr_models = model_dir.to_string_lossy().into_owned();
-    persist_config(st, "PP-OCR 模型目录已设置", false);
+    persist_config(st, "已开始下载 PP-OCR 模型", false);
     st.pp_ocr_downloading = true;
     st.pp_ocr_status = Some(format!("正在下载 PP-OCR {} 模型…", size));
     let (tx, rx) = mpsc::channel();
@@ -1145,7 +1025,6 @@ fn draw_tab_icon(surface: &mut Surface<'_>, tab: SettingsTab, cx: f32, cy: f32, 
         SettingsTab::Save => SettingsIconKind::Save,
         SettingsTab::Ocr => SettingsIconKind::Ocr,
         SettingsTab::Shortcuts => SettingsIconKind::Shortcuts,
-        SettingsTab::ConfigMigration => SettingsIconKind::ConfigMigration,
         SettingsTab::About => SettingsIconKind::About,
     };
     draw_settings_icon(surface, kind, cx, cy, s, c);
@@ -1171,12 +1050,6 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     let content_x = side_w + pt.content_pad;
     let content_w = (w - side_w - pt.content_pad * 2 - scrollbar_reserve).max(320);
 
-    let tab_progress = st
-        .tab_anim_start
-        .map(|start| theme::anim_progress(start, TAB_ANIM_MS))
-        .unwrap_or(1.0);
-    let tab_eased = theme::ease_out_quint(tab_progress);
-    let tab_slide_y = ((1.0 - tab_eased) * 14.0 * s).round() as i32;
     let dropdown_progress = st
         .dropdown_anim_start
         .map(|start| theme::anim_progress(start, DROPDOWN_ANIM_MS))
@@ -1193,29 +1066,72 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         surface.fill_rect(side_w, 0, w - side_w, h, pal.canvas);
         surface.fill_rect(side_w, 0, 1, h, pt.border);
 
-        // 2. 左侧导航菜单项（选中胶囊随切换平滑纵向滑动）
+        // 2. 左侧品牌头 + 导航菜单项（参考现代通透风格：柔和浅蓝选中底 + 主题蓝文字/图标）
         let nav_pad = (12.0 * s).round() as i32;
-        let nav_h = (42.0 * s).round() as i32;
-        let nav_gap = (6.0 * s).round() as i32;
+        let nav_h = (40.0 * s).round() as i32;
+        let nav_gap = (5.0 * s).round() as i32;
         let nav_step = nav_h + nav_gap;
         let nav_w = (side_w - nav_pad * 2).max(60);
-        let nav_start_y = (16.0 * s).round() as i32;
 
-        let indicator_y = nav_start_y + (st.tab_indicator_pos * nav_step as f32).round() as i32;
-        let indicator_rc = PhysicalRect::new(nav_pad, indicator_y, nav_w as u32, nav_h as u32);
-        surface.fill_rounded_rect(indicator_rc, 8.0 * s, pt.accent);
+        // 顶部迷你品牌卡片
+        let brand_y = (16.0 * s).round() as i32;
+        let brand_sz = (36.0 * s).round().max(24.0) as u32;
+        let brand_box = PhysicalRect::new(
+            nav_pad + (4.0 * s).round() as i32,
+            brand_y,
+            brand_sz,
+            brand_sz,
+        );
+        surface.draw_soft_shadow(brand_box, 9.0 * s, (2.0 * s).round() as i32);
+        surface.fill_rounded_rect(brand_box, 9.0 * s, pal.surface);
+        surface.stroke_rounded_rect(brand_box, 9.0 * s, 1.0, pt.border);
+        let brand_icon_pad = (6.0 * s).round() as i32;
+        let brand_icon_sz = (brand_sz as i32 - brand_icon_pad * 2).max(12) as u32;
+        draw_app_icon(
+            &mut surface,
+            PhysicalRect::new(
+                brand_box.x + brand_icon_pad,
+                brand_box.y + brand_icon_pad,
+                brand_icon_sz,
+                brand_icon_sz,
+            ),
+        );
+        let brand_tx = brand_box.right() + (10.0 * s).round() as i32;
+        let brand_tw = (side_w - brand_tx - nav_pad).max(40);
+        texts.push(TextRun {
+            x: brand_tx,
+            y: brand_y - (1.0 * s).round() as i32,
+            width: brand_tw,
+            height: (21.0 * s).round() as i32,
+            text: "RustPin".into(),
+            style: TextStyle::UiBodySemibold,
+            align: TextAlign::Left,
+            color: pal.text,
+        });
+        texts.push(TextRun {
+            x: brand_tx,
+            y: brand_y + (18.0 * s).round() as i32,
+            width: brand_tw,
+            height: (18.0 * s).round() as i32,
+            text: "配置中心".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Left,
+            color: pal.text_hint,
+        });
 
-        let mut ny = nav_start_y;
+        let mut ny = brand_y + brand_sz as i32 + (22.0 * s).round() as i32;
         let has_update_badge = st.config.auto_check_update
             && (st.update_available.is_some() || cached_available_update().is_some());
         for tab in SettingsTab::ALL {
             let rect = PhysicalRect::new(nav_pad, ny, nav_w as u32, nav_h as u32);
             let active = st.tab == tab;
             let hovered = st.hovered == Some(ControlId::Tab(tab));
-            if !active && hovered {
-                surface.fill_rounded_rect(rect, 8.0 * s, pal.hover);
+            if active {
+                surface.fill_rounded_rect(rect, 9.0 * s, pal.active);
+            } else if hovered {
+                surface.fill_rounded_rect(rect, 9.0 * s, pal.hover);
             }
-            let fg = if active { WHITE } else { pal.text };
+            let fg = if active { pal.accent_text } else { pal.text };
             draw_tab_icon(
                 &mut surface,
                 tab,
@@ -1241,10 +1157,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             if tab == SettingsTab::About && has_update_badge {
                 let dot_cx = rect.right() as f32 - 16.0 * s;
                 let dot_cy = rect.y as f32 + rect.height as f32 * 0.5;
-                let dot_r = 4.2 * s;
-                if active {
-                    surface.fill_circle(dot_cx, dot_cy, dot_r + 1.5 * s, WHITE);
-                }
+                let dot_r = 4.0 * s;
                 surface.fill_circle(dot_cx, dot_cy, dot_r, UPDATE_BADGE_RED);
             }
             st.hits.push(HitItem {
@@ -1254,38 +1167,63 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             ny += nav_step;
         }
 
-        // 左下角珊瑚红「恢复所有默认设置」按钮（支持二次点击防误触确认）
-        let reset_h = (38.0 * s).round() as i32;
-        let reset_rect = PhysicalRect::new(
-            nav_pad,
-            (h - nav_pad - reset_h).max(ny + 8),
-            nav_w as u32,
-            reset_h as u32,
-        );
+        // 左下角清爽描边「恢复所有默认设置」按钮（二次确认态切换为珊瑚红防误触）+ 低调版本号
+        let ver_h = (20.0 * s).round() as i32;
+        let reset_h = (36.0 * s).round() as i32;
+        let reset_y = (h - nav_pad - ver_h - (6.0 * s).round() as i32 - reset_h).max(ny + 8);
+        let reset_rect = PhysicalRect::new(nav_pad, reset_y, nav_w as u32, reset_h as u32);
         let reset_label = if st.confirm_reset {
             "再次点击确认恢复"
         } else {
             "恢复所有默认设置"
+        };
+        let reset_variant = if st.confirm_reset {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Secondary
         };
         draw_modern_button(
             &mut surface,
             reset_rect,
             reset_label,
             ButtonStyle {
-                variant: ButtonVariant::Danger,
+                variant: reset_variant,
                 hovered: st.hovered == Some(ControlId::ResetDefaults) || st.confirm_reset,
                 disabled: false,
             },
             pt,
             &mut texts,
         );
+        if !st.confirm_reset {
+            if let Some(lbl) = texts.last_mut() {
+                lbl.x += (8.0 * s).round() as i32;
+                lbl.width = (lbl.width - (8.0 * s).round() as i32).max(20);
+            }
+            draw_refresh_icon(
+                &mut surface,
+                reset_rect.x as f32 + 20.0 * s,
+                reset_rect.y as f32 + reset_rect.height as f32 * 0.5,
+                14.0 * s,
+                pal.text_muted,
+            );
+        }
         st.hits.push(HitItem {
             id: ControlId::ResetDefaults,
             rect: reset_rect,
         });
+        texts.push(TextRun {
+            x: nav_pad + (4.0 * s).round() as i32,
+            y: h - nav_pad - ver_h,
+            width: nav_w,
+            height: ver_h,
+            text: format!("v{}", crate::updater::CURRENT_VERSION),
+            style: TextStyle::MonoRegular,
+            align: TextAlign::Left,
+            color: pal.text_hint,
+        });
 
-        // 3. 右侧可滚动内容区（按分页分发渲染，切页时附带轻微上滑过渡）
-        let start_y = header_h + (10.0 * s).round() as i32 - st.scroll_y + tab_slide_y;
+        // 3. 右侧可滚动内容区（按分页分发渲染）
+        let start_y = header_h + (10.0 * s).round() as i32 - st.scroll_y;
         let content_hit_start = st.hits.len();
         let tab = st.tab;
         let view = TabView {
@@ -1317,7 +1255,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             render_active_tab(tab, &mut ctx, &view, start_y)
         };
 
-        let total_content_h = cy - tab_slide_y + st.scroll_y + (28.0 * s).round() as i32;
+        let total_content_h = cy + st.scroll_y + (28.0 * s).round() as i32;
         st.max_scroll = (total_content_h - h).max(0);
         let max_f = st.max_scroll as f32;
         if st.scroll_target > max_f {
@@ -1400,47 +1338,17 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     };
     let mut overlay_hits: Vec<HitItem> = Vec::new();
 
-    let vp_x = (side_w + 1).max(0) as usize;
-    let vp_y = header_h.max(0) as usize;
-    let is_crossfading = st.tab_anim_start.is_some() && !st.tab_prev_snapshot.is_empty();
-    let prev_snap = is_crossfading.then_some(st.tab_prev_snapshot.as_slice());
-    let prev_size = st.tab_prev_size;
-    let last_buf = &mut st.last_content_snapshot;
-    let last_size = &mut st.last_content_size;
-
-    blit_surface_with_pipeline(
+    blit_surface_with_overlay(
         hdc,
         w,
         h,
         &st.bgra,
         &st.fonts,
         &texts,
-        |dst| {
-            if let Some(prev) = prev_snap {
-                blend_content_crossfade(
-                    dst,
-                    (w as usize, h as usize),
-                    (vp_x, vp_y),
-                    prev,
-                    prev_size,
-                    tab_progress,
-                    s,
-                );
-            } else {
-                capture_content_snapshot(
-                    dst, w as usize, h as usize, vp_x, vp_y, last_buf, last_size,
-                );
-            }
-        },
         |overlay_surface, overlay_texts| {
             draw_overlay_layer(&snap, overlay_surface, overlay_texts, &mut overlay_hits);
         },
     );
-
-    if is_crossfading && tab_progress >= 1.0 {
-        st.tab_prev_snapshot.clear();
-        st.tab_prev_size = (0, 0);
-    }
 
     st.hits.extend(overlay_hits);
 }
@@ -1527,9 +1435,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         st.height = nh;
                         st.open_dropdown = None;
                         st.dropdown_anim_start = None;
-                        st.tab_prev_snapshot.clear();
-                        st.tab_prev_size = (0, 0);
-                        st.last_content_size = (0, 0);
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
                             hide_edit = Some(st.inline_edit);
@@ -1620,27 +1525,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             .unwrap_or(0.016);
                         let mut dirty = false;
 
-                        let pill_target = tab_index(st.tab) as f32;
-                        let pill_diff = pill_target - st.tab_indicator_pos;
-                        if pill_diff.abs() > 0.004 {
-                            st.tab_indicator_pos +=
-                                pill_diff * theme::damp_factor(TAB_PILL_DAMP_SPEED, dt);
-                            if (pill_target - st.tab_indicator_pos).abs() <= 0.004 {
-                                st.tab_indicator_pos = pill_target;
-                            }
-                            dirty = true;
-                        } else if st.tab_indicator_pos != pill_target {
-                            st.tab_indicator_pos = pill_target;
-                        }
-
-                        if let Some(start) = st.tab_anim_start {
-                            dirty = true;
-                            if theme::anim_progress(start, TAB_ANIM_MS) >= 1.0 {
-                                st.tab_anim_start = None;
-                                st.tab_prev_snapshot.clear();
-                                st.tab_prev_size = (0, 0);
-                            }
-                        }
                         if let Some(start) = st.dropdown_anim_start {
                             dirty = true;
                             if theme::anim_progress(start, DROPDOWN_ANIM_MS) >= 1.0 {
@@ -1840,18 +1724,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             st.dropdown_anim_start = None;
                             if st.tab != tab {
-                                // 复用上一帧已完成渲染的右侧快照，零额外绘制即可实现平滑 Crossfade。
-                                if st.last_content_size.0 > 0 && st.last_content_size.1 > 0 {
-                                    st.tab_prev_snapshot.clone_from(&st.last_content_snapshot);
-                                    st.tab_prev_size = st.last_content_size;
-                                }
-                                st.tab_anim_start = Some(Instant::now());
                                 st.tab = tab;
                                 st.scroll_y = 0;
                                 st.scroll_pos = 0.0;
                                 st.scroll_target = 0.0;
                                 st.scroll_anim_active = false;
-                                ensure_anim_timer(st);
                             }
                         }
                         Some((ControlId::CheckAutoStart, _)) => {
@@ -1916,9 +1793,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let cur = path_field_mut(&mut st.config, field).trim().to_string();
                             let initial = (!cur.is_empty()).then(|| PathBuf::from(cur));
                             let title = match field {
-                                PathField::SaveDir => "选择截图默认保存目录",
-                                PathField::LocalOcrDir => "选择本地 OCR 运行库目录",
-                                PathField::PpOcrModels => "选择 PP-OCR 模型文件目录",
+                                PathField::Dir => "选择本地 OCR 运行库目录",
                                 _ => "选择文件夹",
                             };
                             modal_action = Some(ModalDialogAction::BrowseFolder {
@@ -1932,11 +1807,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             let cur = path_field_mut(&mut st.config, field).trim().to_string();
                             let initial = (!cur.is_empty()).then(|| PathBuf::from(cur));
                             let (title, filter) = match field {
-                                PathField::LocalOcrBridge => (
+                                PathField::Bridge => (
                                     "选择本地 OCR 桥接程序",
                                     "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0",
                                 ),
-                                PathField::LocalOcrExe => (
+                                PathField::Exe => (
                                     "选择本地 OCR 组件",
                                     "OCR 组件 (*.exe;*.bin)\0*.exe;*.bin\0所有文件 (*.*)\0*.*\0\0",
                                 ),
@@ -2092,7 +1967,13 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         Some((ControlId::OpenSaveDir, _)) => {
                             st.open_dropdown = None;
-                            let dir = PathBuf::from(&st.config.save_dir);
+                            let dir = AppConfig::pictures_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = Command::new("explorer").arg(dir).spawn();
+                        }
+                        Some((ControlId::OpenPpOcrModelsDir, _)) => {
+                            st.open_dropdown = None;
+                            let dir = AppConfig::pp_ocr_models_dir(&st.config.pp_ocr_model_size);
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = Command::new("explorer").arg(dir).spawn();
                         }
@@ -2106,6 +1987,21 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             let _ = Command::new("explorer")
                                 .arg("https://github.com/just4pepsi/RustPin")
+                                .spawn();
+                        }
+                        Some((ControlId::OpenReleases, _)) => {
+                            st.open_dropdown = None;
+                            let url = if st.config.update_source == "cnb" {
+                                "https://cnb.cool/rustpin.cnb/RustPin/-/releases"
+                            } else {
+                                "https://github.com/just4pepsi/RustPin/releases"
+                            };
+                            let _ = Command::new("explorer").arg(url).spawn();
+                        }
+                        Some((ControlId::OpenCommunity, _)) => {
+                            st.open_dropdown = None;
+                            let _ = Command::new("explorer")
+                                .arg("https://docs.qq.com/doc/DSmdNaGpNaGxtaHJR")
                                 .spawn();
                         }
                         Some((ControlId::AutoDetectLocalOcr, _)) => {
@@ -2833,7 +2729,7 @@ fn switch_data_dir(hwnd: HWND, target: Option<&std::path::Path>) {
                         set_notice(
                             st,
                             NoticeKind::Success,
-                            "已迁移配置、截图历史与日志到新目录",
+                            "已迁移配置、历史、模型、日志及 pictures 到新目录",
                             true,
                         );
                     }
