@@ -16,9 +16,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
-    GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, SetWindowRgn, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
-    LOGPIXELSX, PAINTSTRUCT, RGN_DIFF, RGN_ERROR, SRCCOPY,
+    GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromRect, ReleaseDC, SelectObject,
+    SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HDC, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_DIFF,
+    RGN_ERROR, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -239,23 +240,66 @@ pub(crate) fn draw_tooltip_card(
     }
 }
 
-/// 根据目标选区计算悬浮栏的屏幕坐标（默认贴选区右下下方，触底时自动上翻）。
+/// 查询指定矩形所在显示器的工作区（自动避开任务栏，支持负坐标副屏与远程虚拟显示器）。
+/// 若查询失败则安全回退至主屏尺寸。
+pub(crate) fn monitor_work_area_for_rect(rect: PhysicalRect) -> RECT {
+    let target = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !monitor.0.is_null() && GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let work = info.rcWork;
+            if work.right > work.left && work.bottom > work.top {
+                return work;
+            }
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+
+/// 根据目标选区计算悬浮栏的屏幕坐标（基于选区所在显示器工作区，默认贴选区右下下方，触底时自动上翻）。
 pub(crate) fn compute_floating_bar_pos(
     anchor: PhysicalRect,
     bar_w: i32,
     bar_h: i32,
     scale: f32,
 ) -> (i32, i32) {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let bounds = monitor_work_area_for_rect(anchor);
+    compute_floating_bar_pos_in_bounds(anchor, bar_w, bar_h, scale, bounds)
+}
+
+fn compute_floating_bar_pos_in_bounds(
+    anchor: PhysicalRect,
+    bar_w: i32,
+    bar_h: i32,
+    scale: f32,
+    bounds: RECT,
+) -> (i32, i32) {
     let margin = (10.0 * scale).round() as i32;
-    let bar_x = (anchor.right() - bar_w).clamp(8, (screen_w - bar_w - 8).max(8));
-    let bar_y = if anchor.bottom() + margin + bar_h + 8 <= screen_h {
+    let min_x = bounds.left + 8;
+    let max_x = (bounds.right - bar_w - 8).max(min_x);
+    let min_y = bounds.top + 8;
+    let max_y = bounds.bottom - 8;
+    let bar_x = (anchor.right() - bar_w).clamp(min_x, max_x);
+    let bar_y = if anchor.bottom() + margin + bar_h <= max_y {
         anchor.bottom() + margin
-    } else if anchor.y - margin - bar_h >= 8 {
+    } else if anchor.y - margin - bar_h >= min_y {
         anchor.y - margin - bar_h
     } else {
-        (anchor.bottom() - margin - bar_h).max(8)
+        (anchor.bottom() - margin - bar_h).clamp(min_y, (max_y - bar_h).max(min_y))
     };
     (bar_x, bar_y)
 }
@@ -665,7 +709,7 @@ pub(crate) fn blit_surface_with_overlay<F>(
 /// 支持后处理回调的复用双缓冲合成管线：先完成底图与文本绘制，再执行 Crossfade 等像素混合，
 /// 最后叠加顶层浮层并一次性 `BitBlt` 到目标 DC（彻底消除每帧重复创建/销毁 GDI DIBSection 的卡顿）。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn blit_surface_with_pipeline<P, F>(
+fn blit_surface_with_pipeline<P, F>(
     hdc: HDC,
     width: i32,
     height: i32,
@@ -1090,15 +1134,24 @@ impl FloatingTooltip {
         let s = self.scale;
         let t = ToolbarTheme::for_scale(s);
         let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, s);
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let bar_phys = PhysicalRect::new(
+            bar_rc.left,
+            bar_rc.top,
+            (bar_rc.right - bar_rc.left).max(1) as u32,
+            (bar_rc.bottom - bar_rc.top).max(1) as u32,
+        );
+        let bounds = monitor_work_area_for_rect(bar_phys);
         let anchor_cx = bar_rc.left + btn_rect.x + btn_rect.width as i32 / 2;
         let tip_gap = t.tooltip_gap;
-        let tip_x = (anchor_cx - tip_w / 2).clamp(8, (screen_w - tip_w - 8).max(8));
+        let min_x = bounds.left + 8;
+        let max_x = (bounds.right - tip_w - 8).max(min_x);
+        let min_y = bounds.top + 4;
+        let max_y = (bounds.bottom - tip_h - 4).max(min_y);
+        let tip_x = (anchor_cx - tip_w / 2).clamp(min_x, max_x);
         let above_y = bar_rc.top - tip_gap - tip_h;
         let below_y = bar_rc.bottom + tip_gap;
-        let fits_above = above_y >= 4;
-        let fits_below = below_y + tip_h <= screen_h - 4;
+        let fits_above = above_y >= min_y;
+        let fits_below = below_y <= max_y;
 
         let tip_y = if let Some(avoid) = avoid_rect {
             let above_hits = rects_overlap(
@@ -1116,12 +1169,12 @@ impl FloatingTooltip {
             } else if fits_above {
                 above_y
             } else {
-                below_y.clamp(4, (screen_h - tip_h - 4).max(4))
+                below_y.clamp(min_y, max_y)
             }
         } else if fits_above {
             above_y
         } else {
-            below_y.min((screen_h - tip_h - 4).max(4))
+            below_y.clamp(min_y, max_y)
         };
 
         ACTIVE_TOOLTIP.with(|slot| {
@@ -1251,7 +1304,7 @@ impl PopoverPlacement {
     }
 }
 
-/// 根据宿主工具栏位置与触发按钮矩形，计算带指向箭头弹窗的屏幕定位与翻转方向。
+/// 根据宿主工具栏位置与触发按钮矩形，计算带指向箭头弹窗的屏幕定位与翻转方向（基于宿主所在显示器工作区）。
 pub(crate) fn compute_popover_placement(
     bar_hwnd: HWND,
     anchor_btn: PhysicalRect,
@@ -1265,10 +1318,15 @@ pub(crate) fn compute_popover_placement(
             return None;
         }
     }
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let bar_phys = PhysicalRect::new(
+        bar_rc.left,
+        bar_rc.top,
+        (bar_rc.right - bar_rc.left).max(1) as u32,
+        (bar_rc.bottom - bar_rc.top).max(1) as u32,
+    );
+    let bounds = monitor_work_area_for_rect(bar_phys);
     Some(compute_popover_placement_in_bounds(
-        bar_rc, anchor_btn, card_w, item_count, scale, screen_w, screen_h,
+        bar_rc, anchor_btn, card_w, item_count, scale, bounds,
     ))
 }
 
@@ -1278,8 +1336,7 @@ fn compute_popover_placement_in_bounds(
     card_w: i32,
     item_count: usize,
     scale: f32,
-    screen_w: i32,
-    screen_h: i32,
+    bounds: RECT,
 ) -> PopoverPlacement {
     let t = ToolbarTheme::for_scale(scale);
     let pad = t.popover_pad;
@@ -1296,17 +1353,22 @@ fn compute_popover_placement_in_bounds(
     let win_w = card_w + shadow_pad * 2;
     let win_h = card_h + arrow_h_i + shadow_pad * 2;
 
+    let min_x = bounds.left + 8;
+    let max_x = (bounds.right - card_w - 8).max(min_x);
+    let min_y = bounds.top + 8;
+    let max_y = (bounds.bottom - card_h - 8).max(min_y);
+
     let anchor_cx_screen = bar_rc.left + anchor_btn.x + anchor_btn.width as i32 / 2;
-    let card_screen_x = (anchor_cx_screen - card_w / 2).clamp(8, (screen_w - card_w - 8).max(8));
+    let card_screen_x = (anchor_cx_screen - card_w / 2).clamp(min_x, max_x);
     let win_x = card_screen_x - shadow_pad;
 
     let gap = t.popover_gap;
-    let arrow_down = bar_rc.top - gap - arrow_h_i - card_h >= 8;
+    let arrow_down = bar_rc.top - gap - arrow_h_i - card_h >= min_y;
     let (win_y, card_y) = if arrow_down {
         let card_screen_y = bar_rc.top - gap - arrow_h_i - card_h;
         (card_screen_y - shadow_pad, shadow_pad)
     } else {
-        let card_screen_y = (bar_rc.bottom + gap + arrow_h_i).min((screen_h - card_h - 8).max(8));
+        let card_screen_y = (bar_rc.bottom + gap + arrow_h_i).clamp(min_y, max_y);
         (
             card_screen_y - arrow_h_i - shadow_pad,
             shadow_pad + arrow_h_i,
@@ -1614,6 +1676,12 @@ mod tests {
 
     #[test]
     fn popover_flips_arrow_and_hits_items() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
         let btn = PhysicalRect::new(30, 6, 62, 38);
         let bar_low = RECT {
             left: 500,
@@ -1621,7 +1689,7 @@ mod tests {
             right: 800,
             bottom: 650,
         };
-        let above = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, 1920, 1080);
+        let above = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, primary);
         assert!(above.arrow_down);
         assert_eq!(above.item_rects.len(), 4);
         let second = above.item_rects[1];
@@ -1636,13 +1704,61 @@ mod tests {
             right: 800,
             bottom: 70,
         };
-        let below = compute_popover_placement_in_bounds(bar_top, btn, 108, 4, 1.0, 1920, 1080);
+        let below = compute_popover_placement_in_bounds(bar_top, btn, 108, 4, 1.0, primary);
         assert!(!below.arrow_down);
         assert!(below.card_rect.y > above.card_rect.y);
     }
 
     #[test]
+    fn floating_bar_and_popover_stay_on_secondary_monitor() {
+        let right_mon = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let anchor_right = PhysicalRect::new(2200, 200, 600, 400);
+        let (bx, by) = compute_floating_bar_pos_in_bounds(anchor_right, 320, 50, 1.0, right_mon);
+        assert!(bx >= right_mon.left && bx + 320 <= right_mon.right);
+        assert_eq!(by, anchor_right.bottom() + 10);
+
+        let left_mon = RECT {
+            left: -1920,
+            top: -100,
+            right: 0,
+            bottom: 980,
+        };
+        let anchor_left = PhysicalRect::new(-1600, 100, 500, 400);
+        let (lx, ly) = compute_floating_bar_pos_in_bounds(anchor_left, 320, 50, 1.0, left_mon);
+        assert!(lx >= left_mon.left && lx + 320 <= left_mon.right);
+        assert!(ly >= left_mon.top && ly + 50 <= left_mon.bottom);
+
+        let bar_rc = RECT {
+            left: lx,
+            top: ly,
+            right: lx + 320,
+            bottom: ly + 50,
+        };
+        let pop = compute_popover_placement_in_bounds(
+            bar_rc,
+            PhysicalRect::new(20, 6, 60, 38),
+            110,
+            4,
+            1.0,
+            left_mon,
+        );
+        assert!(pop.win_x + pop.card_rect.x >= left_mon.left + 8);
+        assert!(pop.win_x + pop.card_rect.right() <= left_mon.right - 8);
+    }
+
+    #[test]
     fn bubble_sdf_includes_arrow_tip_and_card_center() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
         let t = ToolbarTheme::for_scale(1.0);
         let btn = PhysicalRect::new(30, 6, 62, 38);
         let bar_low = RECT {
@@ -1651,7 +1767,7 @@ mod tests {
             right: 800,
             bottom: 650,
         };
-        let placement = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, 1920, 1080);
+        let placement = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, primary);
         let card = placement.card_rect;
         let d_center = sd_popover_bubble(
             card.x as f32 + card.width as f32 * 0.5,

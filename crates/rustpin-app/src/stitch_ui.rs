@@ -23,19 +23,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
-    KillTimer, PostMessageW, RegisterClassW, SetCursorPos, SetTimer, SetWindowPos, ShowWindow,
-    WindowFromPoint, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, KillTimer,
+    PostMessageW, RegisterClassW, SetCursorPos, SetTimer, SetWindowPos, ShowWindow,
+    WindowFromPoint, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, begin_window_drag, blit_surface_with_texts,
     compute_floating_bar_pos, compute_popover_placement, draw_toolbar_button_bg,
-    draw_toolbar_divider, draw_toolbar_shell, exclude_window_from_capture, mouse_point,
+    draw_toolbar_divider, draw_toolbar_shell, monitor_work_area_for_rect, mouse_point,
     render_popover_menu_layered, toolbar_icon_color, track_mouse_leave, window_scale_factor,
     CursorKind, FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverMenuSpec,
     PopoverPlacement, WM_MOUSELEAVE,
@@ -475,6 +475,7 @@ struct PreviewMetrics {
     direction: StitchDirection,
     x: i32,
     y: i32,
+    min_y: i32,
     bottom_anchor: i32,
     width: i32,
     height: i32,
@@ -488,10 +489,13 @@ impl PreviewMetrics {
         direction: StitchDirection,
         scale: f32,
         bar_rect: PhysicalRect,
-        screen_w: i32,
-        screen_h: i32,
+        bounds: RECT,
     ) -> Self {
         let gap = (10.0 * scale).round() as i32;
+        let min_x = bounds.left + 8;
+        let max_x = bounds.right - 8;
+        let min_y = bounds.top + 8;
+        let max_y = bounds.bottom - 8;
         match direction {
             StitchDirection::Vertical => {
                 let width = (rect.width as f32 * 0.22)
@@ -499,30 +503,31 @@ impl PreviewMetrics {
                     .clamp(150.0 * scale, 220.0 * scale) as i32;
 
                 // 优先停靠在选区左侧底齐，左侧空间不足时自动切到右侧
-                let x = if rect.x - gap - width >= 8 {
+                let x = if rect.x - gap - width >= min_x {
                     rect.x - gap - width
-                } else if rect.right() + gap + width + 8 <= screen_w {
+                } else if rect.right() + gap + width <= max_x {
                     rect.right() + gap
-                } else if rect.x > screen_w - rect.right() {
-                    8
+                } else if rect.x - bounds.left > bounds.right - rect.right() {
+                    min_x
                 } else {
-                    (screen_w - width - 8).max(8)
+                    (max_x - width).max(min_x)
                 };
 
-                let bottom_anchor = rect.bottom().min(screen_h - 8);
+                let bottom_anchor = rect.bottom().min(max_y);
                 let max_height = (rect.height as i32)
-                    .min((bottom_anchor - 8).max(120))
+                    .min((bottom_anchor - min_y).max(120))
                     .max(120);
 
                 let init_h =
                     ((rect.height as u64 * width as u64) / rect.width.max(1) as u64) as i32;
                 let height = init_h.clamp((64.0 * scale).round() as i32, max_height);
-                let y = (bottom_anchor - height).max(8);
+                let y = (bottom_anchor - height).max(min_y);
 
                 Self {
                     direction,
                     x,
                     y,
+                    min_y,
                     bottom_anchor,
                     width,
                     height,
@@ -538,25 +543,23 @@ impl PreviewMetrics {
 
                 // 避开悬浮工具栏：默认停靠在选区正上方，空间不足或工具栏在上方时自动避让至下方
                 let y = if !bar_above {
-                    if rect.y - gap - height >= 8 {
+                    if rect.y - gap - height >= min_y {
                         rect.y - gap - height
-                    } else if bar_rect.bottom() + gap + height + 8 <= screen_h {
+                    } else if bar_rect.bottom() + gap + height <= max_y {
                         bar_rect.bottom() + gap
                     } else {
-                        8
+                        min_y
                     }
-                } else if rect.bottom() + gap + height + 8 <= screen_h {
+                } else if rect.bottom() + gap + height <= max_y {
                     rect.bottom() + gap
-                } else if bar_rect.y - gap - height >= 8 {
+                } else if bar_rect.y - gap - height >= min_y {
                     bar_rect.y - gap - height
                 } else {
-                    (screen_h - height - 8).max(8)
+                    (max_y - height).max(min_y)
                 };
 
-                let x = rect.x.clamp(8, (screen_w - 120 - 8).max(8));
-                let max_width = (rect.width as i32)
-                    .min((screen_w - x - 8).max(120))
-                    .max(120);
+                let x = rect.x.clamp(min_x, (max_x - 120).max(min_x));
+                let max_width = (rect.width as i32).min((max_x - x).max(120)).max(120);
                 let init_w =
                     ((rect.width as u64 * height as u64) / rect.height.max(1) as u64) as i32;
                 let width = init_w.clamp((80.0 * scale).round() as i32, max_width);
@@ -565,6 +568,7 @@ impl PreviewMetrics {
                     direction,
                     x,
                     y,
+                    min_y,
                     bottom_anchor: y + height,
                     width,
                     height,
@@ -581,7 +585,7 @@ impl PreviewMetrics {
                 let scaled_h =
                     ((total_h as u64 * self.width as u64) / total_w.max(1) as u64) as i32;
                 let height = scaled_h.clamp((64.0 * scale).round() as i32, self.max_height);
-                let top_y = (self.bottom_anchor - height).max(8);
+                let top_y = (self.bottom_anchor - height).max(self.min_y);
                 (self.x, top_y, self.width, height)
             }
             StitchDirection::Horizontal => {
@@ -655,9 +659,8 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     let (bar_x, bar_y) = compute_floating_bar_pos(rect, layout.width, layout.m.bar_h, scale);
     let bar_rect = PhysicalRect::new(bar_x, bar_y, layout.width as u32, layout.m.bar_h as u32);
 
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let preview = PreviewMetrics::compute(rect, direction, scale, bar_rect, screen_w, screen_h);
+    let bounds = monitor_work_area_for_rect(rect);
+    let preview = PreviewMetrics::compute(rect, direction, scale, bar_rect, bounds);
 
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let bar_wc = WNDCLASSW {
@@ -746,11 +749,9 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
 
     let esc_guard = GlobalEscGuard::register(bar_hwnd, HOTKEY_ESC_STITCH);
     let tooltip = FloatingTooltip::new(scale)?;
-    // 仅排除悬浮控制窗（HollowFrameWindow 已通过镂空 HRGN 严格位于选区外，避免 Win10 抓屏异常）；
-    // exclude_window_from_capture 内部会检测 Win10 2004+，旧版系统自动跳过以防黑块。
-    for aux_hwnd in [bar_hwnd, preview_hwnd, popup_hwnd, tooltip.hwnd()] {
-        exclude_window_from_capture(aux_hwnd);
-    }
+    // 不对工具栏/预览/弹层/提示气泡调用 WDA_EXCLUDEFROMCAPTURE：
+    // 它们均停靠在选区外侧，正常情况下不会被缝进长截图；
+    // 一旦排除抓屏，网易 UU 远程等依赖整屏抓屏的远程桌面软件将完全看不到这些控制 UI。
     let bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
     let preview_bgra = vec![0u8; preview.max_buffer_bytes()];
     let fonts = FontSet::new(scale);
@@ -919,16 +920,9 @@ fn switch_stitch_direction(state: &mut StitchSessionState, new_dir: StitchDirect
             )
         }
     };
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    state.preview = PreviewMetrics::compute(
-        state.rect,
-        new_dir,
-        state.layout.m.scale,
-        bar_rect,
-        screen_w,
-        screen_h,
-    );
+    let bounds = monitor_work_area_for_rect(state.rect);
+    state.preview =
+        PreviewMetrics::compute(state.rect, new_dir, state.layout.m.scale, bar_rect, bounds);
     let min_bytes = state.preview.max_buffer_bytes();
     if state.preview_bgra.len() < min_bytes {
         state.preview_bgra.resize(min_bytes, 0);
@@ -1674,7 +1668,13 @@ mod tests {
         let rect = PhysicalRect::new(400, 300, 600, 400);
         let bar = PhysicalRect::new(450, 710, 460, 50);
 
-        let v = PreviewMetrics::compute(rect, StitchDirection::Vertical, 1.0, bar, 1920, 1080);
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let v = PreviewMetrics::compute(rect, StitchDirection::Vertical, 1.0, bar, primary);
         assert!(v.x + v.width <= rect.x);
         let (_, y1, w1, h1) = v.desired_rect(600, 400, 1.0);
         let (_, y2, w2, h2) = v.desired_rect(600, 1200, 1.0);
@@ -1682,7 +1682,7 @@ mod tests {
         assert!(h2 > h1);
         assert!(y2 < y1);
 
-        let h = PreviewMetrics::compute(rect, StitchDirection::Horizontal, 1.0, bar, 1920, 1080);
+        let h = PreviewMetrics::compute(rect, StitchDirection::Horizontal, 1.0, bar, primary);
         assert!(h.y + h.height <= rect.y);
         let (hx1, hy1, hw1, hh1) = h.desired_rect(600, 400, 1.0);
         let (hx2, hy2, hw2, hh2) = h.desired_rect(1800, 400, 1.0);
@@ -1691,6 +1691,18 @@ mod tests {
         assert_eq!(hh1, hh2);
         assert!(hw2 > hw1);
         assert!(hw2 <= h.max_width);
+
+        // 副屏（右扩展屏 x >= 1920）下的预览窗应停靠在副屏工作区内，不能被拉回主屏。
+        let secondary = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let s_rect = PhysicalRect::new(2200, 200, 600, 400);
+        let s_bar = PhysicalRect::new(2250, 610, 460, 50);
+        let sv = PreviewMetrics::compute(s_rect, StitchDirection::Vertical, 1.0, s_bar, secondary);
+        assert!(sv.x >= secondary.left && sv.x + sv.width <= secondary.right);
     }
 
     #[test]
