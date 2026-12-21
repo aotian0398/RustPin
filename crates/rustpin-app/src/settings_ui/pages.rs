@@ -19,7 +19,8 @@ use crate::floating_ui::{
     draw_modern_button, draw_modern_input, draw_panel_card, ButtonStyle, ButtonVariant,
 };
 use crate::icons::{
-    draw_app_icon, draw_chat_icon, draw_external_link_icon, draw_github_icon, draw_refresh_icon,
+    draw_app_icon, draw_chat_icon, draw_external_link_icon, draw_folder_icon, draw_github_icon,
+    draw_refresh_icon,
 };
 use crate::render::{draw_chevron, Surface};
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
@@ -1427,6 +1428,21 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     cy + card_h
 }
 
+/// 简化显示数据目录路径（位于 `%APPDATA%` 下时缩写为 `AppData/Roaming/...`）。
+fn format_short_data_dir() -> String {
+    let raw = AppConfig::app_data_dir().to_string_lossy().into_owned();
+    let normalized = raw.replace('\\', "/");
+    if let Some(pos) = normalized.find("/AppData/") {
+        return normalized[pos + 1..].to_string();
+    }
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 3 {
+        format!("{}/…/{}", parts[0], parts[parts.len() - 1])
+    } else {
+        normalized
+    }
+}
+
 /// 在关于页大卡片右上角绘制柔光氛围与半透明玻璃取景框装饰（严格裁剪在圆角卡片内部）。
 fn draw_about_ambient_backdrop(surface: &mut Surface<'_>, card: PhysicalRect, radius: f32, s: f32) {
     let dark = theme::is_dark();
@@ -1930,14 +1946,21 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     if show_progress {
         cur_y = progress_y + (6.0 * s).round() as i32;
     }
-    let divider_y = cur_y + (44.0 * s).round() as i32;
-    let footer_y = divider_y + (18.0 * s).round() as i32;
-    let footer_h = if compact_footer {
-        (50.0 * s).round() as i32
+    let divider_y = cur_y + (40.0 * s).round() as i32;
+    let config_row_y = divider_y + (14.0 * s).round() as i32;
+    let footer_line_h = (26.0 * s).round() as i32;
+    let config_row_h = if compact_footer {
+        footer_line_h * 2 + (2.0 * s).round() as i32
     } else {
-        (24.0 * s).round() as i32
+        footer_line_h
     };
-    let hero_h = (footer_y + footer_h + (22.0 * s).round() as i32) - cy;
+    let footer_y = config_row_y + config_row_h + (4.0 * s).round() as i32;
+    let footer_h = if compact_footer {
+        footer_line_h * 2 + (2.0 * s).round() as i32
+    } else {
+        footer_line_h
+    };
+    let hero_h = (footer_y + footer_h + (18.0 * s).round() as i32) - cy;
 
     let card = PhysicalRect::new(card_x, cy, card_w as u32, hero_h as u32);
     draw_panel_card(ctx.surface, card, pt);
@@ -2309,15 +2332,138 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         }
     }
 
-    // 底部分隔线与极简页脚（遵循边界：不重复放导入/导出/配置路径）
+    // 底部分隔线与两行 Element Plus 风格文字按钮页脚（无边框，悬停浅底高亮 + 提示气泡）
     ctx.surface
         .fill_rect(inner_x, divider_y, inner_w, 1, pal.divider);
 
-    let line_h = (24.0 * s).round() as i32;
+    let line_h = footer_line_h;
+    let btn_px = (6.0 * s).round() as i32;
     let sep_tw = measure_text_width("·", TextStyle::UiCaption, s).ceil() as i32;
-    let sep_pad = (8.0 * s).round() as i32;
-    let mut lx = inner_x;
+    let sep_pad = (3.0 * s).round() as i32;
+    let draw_plain_text_btn = |ctx: &mut PageCtx<'_, '_>,
+                               x: i32,
+                               y: i32,
+                               label: &str,
+                               id: ControlId,
+                               base_col: Rgba|
+     -> i32 {
+        let tw = measure_text_width(label, TextStyle::UiCaption, s).ceil() as i32;
+        let rc = PhysicalRect::new(x, y, (tw + btn_px * 2) as u32, line_h as u32);
+        let hovered = ctx.hovered == Some(id);
+        if hovered {
+            ctx.surface.fill_rounded_rect(rc, 5.0 * s, pal.hover);
+        }
+        ctx.texts.push(TextRun {
+            x: rc.x + btn_px,
+            y: rc.y,
+            width: tw,
+            height: line_h,
+            text: label.into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Left,
+            color: if hovered { pal.accent_text } else { base_col },
+        });
+        ctx.hits.push(HitItem { id, rect: rc });
+        rc.width as i32
+    };
 
+    // 第一行：导入配置 · 导出配置 · 配置路径（点击修改）: <path> 📁
+    let mut cx1 = inner_x - btn_px;
+    cx1 += draw_plain_text_btn(
+        ctx,
+        cx1,
+        config_row_y,
+        "导入配置",
+        ControlId::ImportConfig,
+        pal.text_muted,
+    );
+    ctx.texts.push(TextRun {
+        x: cx1 + sep_pad,
+        y: config_row_y,
+        width: sep_tw,
+        height: line_h,
+        text: "·".into(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::Center,
+        color: pal.text_disabled,
+    });
+    cx1 += sep_pad + sep_tw + sep_pad;
+    cx1 += draw_plain_text_btn(
+        ctx,
+        cx1,
+        config_row_y,
+        "导出配置",
+        ControlId::ExportConfig,
+        pal.text_muted,
+    );
+
+    let short_dir = format_short_data_dir();
+    let dir_label = format!("配置路径（点击修改）: {short_dir}");
+    let folder_sz = (14.0 * s).round() as i32;
+    let folder_gap = (5.0 * s).round() as i32;
+    let dir_y = if compact_footer {
+        config_row_y + line_h + (2.0 * s).round() as i32
+    } else {
+        ctx.texts.push(TextRun {
+            x: cx1 + sep_pad,
+            y: config_row_y,
+            width: sep_tw,
+            height: line_h,
+            text: "·".into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: pal.text_disabled,
+        });
+        cx1 += sep_pad + sep_tw + sep_pad;
+        config_row_y
+    };
+    let dir_x = if compact_footer {
+        inner_x - btn_px
+    } else {
+        cx1
+    };
+    let max_dir_w = (inner_x + inner_w + btn_px - dir_x).max(80);
+    let raw_dir_tw = measure_text_width(&dir_label, TextStyle::UiCaption, s).ceil() as i32;
+    let dir_tw = raw_dir_tw.min((max_dir_w - btn_px * 2 - folder_gap - folder_sz).max(40));
+    let dir_rc = PhysicalRect::new(
+        dir_x,
+        dir_y,
+        (dir_tw + btn_px * 2 + folder_gap + folder_sz) as u32,
+        line_h as u32,
+    );
+    let dir_hovered = ctx.hovered == Some(ControlId::BrowseDataDir);
+    if dir_hovered {
+        ctx.surface.fill_rounded_rect(dir_rc, 5.0 * s, pal.hover);
+    }
+    let dir_color = if dir_hovered {
+        pal.accent_text
+    } else {
+        pal.text_muted
+    };
+    ctx.texts.push(TextRun {
+        x: dir_rc.x + btn_px,
+        y: dir_rc.y,
+        width: dir_tw,
+        height: line_h,
+        text: dir_label,
+        style: TextStyle::UiCaption,
+        align: TextAlign::LeftEllipsis,
+        color: dir_color,
+    });
+    draw_folder_icon(
+        ctx.surface,
+        (dir_rc.x + btn_px + dir_tw + folder_gap) as f32 + folder_sz as f32 * 0.5,
+        dir_rc.y as f32 + line_h as f32 * 0.5,
+        s * 0.62,
+        dir_color,
+    );
+    ctx.hits.push(HitItem {
+        id: ControlId::BrowseDataDir,
+        rect: dir_rc,
+    });
+
+    // 第二行：© RustPin 开源项目 · 导出日志 · 更新日志                              用户交流 ↗
+    let mut lx = inner_x;
     let copyright_text = "© RustPin 开源项目";
     let copyright_w = measure_text_width(copyright_text, TextStyle::UiCaption, s).ceil() as i32;
     ctx.texts.push(TextRun {
@@ -2330,7 +2476,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         align: TextAlign::Left,
         color: pal.text_hint,
     });
-    lx += copyright_w;
+    lx += copyright_w + (2.0 * s).round() as i32;
 
     for (label, id) in [
         ("导出日志", ControlId::ExportLog),
@@ -2347,25 +2493,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
             color: pal.text_disabled,
         });
         lx += sep_pad + sep_tw + sep_pad;
-        let tw = measure_text_width(label, TextStyle::UiCaption, s).ceil() as i32;
-        let rect = PhysicalRect::new(lx, footer_y, tw as u32, line_h as u32);
-        let hovered = ctx.hovered == Some(id);
-        ctx.texts.push(TextRun {
-            x: rect.x,
-            y: rect.y,
-            width: tw,
-            height: line_h,
-            text: label.into(),
-            style: TextStyle::UiCaption,
-            align: TextAlign::Left,
-            color: if hovered {
-                pal.accent_text
-            } else {
-                pal.text_hint
-            },
-        });
-        ctx.hits.push(HitItem { id, rect });
-        lx += tw;
+        lx += draw_plain_text_btn(ctx, lx, footer_y, label, id, pal.text_hint);
     }
 
     // 右侧「用户交流」外链
@@ -2373,26 +2501,29 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     let comm_tw = measure_text_width(comm_label, TextStyle::UiCaption, s).ceil() as i32;
     let ext_icon_sz = (12.0 * s).round() as i32;
     let ext_gap = (4.0 * s).round() as i32;
-    let comm_w = comm_tw + ext_gap + ext_icon_sz;
+    let comm_w = comm_tw + ext_gap + ext_icon_sz + btn_px * 2;
     let comm_y = if compact_footer {
-        footer_y + (26.0 * s).round() as i32
+        footer_y + line_h + (2.0 * s).round() as i32
     } else {
         footer_y
     };
     let comm_x = if compact_footer {
-        inner_x
+        inner_x - btn_px
     } else {
-        inner_x + inner_w - comm_w
+        inner_x + inner_w + btn_px - comm_w
     };
     let comm_rect = PhysicalRect::new(comm_x, comm_y, comm_w as u32, line_h as u32);
     let comm_hovered = ctx.hovered == Some(ControlId::OpenCommunity);
+    if comm_hovered {
+        ctx.surface.fill_rounded_rect(comm_rect, 5.0 * s, pal.hover);
+    }
     let comm_color = if comm_hovered {
         pal.accent_text
     } else {
         pal.text_hint
     };
     ctx.texts.push(TextRun {
-        x: comm_rect.x,
+        x: comm_rect.x + btn_px,
         y: comm_rect.y,
         width: comm_tw,
         height: line_h,
@@ -2403,7 +2534,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     });
     draw_external_link_icon(
         ctx.surface,
-        (comm_rect.x + comm_tw + ext_gap) as f32 + ext_icon_sz as f32 * 0.5,
+        (comm_rect.x + btn_px + comm_tw + ext_gap) as f32 + ext_icon_sz as f32 * 0.5,
         comm_rect.y as f32 + line_h as f32 * 0.5,
         ext_icon_sz as f32,
         comm_color,

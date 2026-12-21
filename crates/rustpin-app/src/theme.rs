@@ -1,5 +1,4 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use rustpin_core::Rgba;
 
@@ -187,37 +186,6 @@ pub fn system_prefers_dark() -> bool {
         )
     };
     status.is_ok() && value == 0
-}
-
-/// 三次缓出曲线（0.0..=1.0 -> 0.0..=1.0），用于 Toast 入场等轻量动画。
-#[inline]
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let x = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - x * x * x
-}
-
-/// 五次缓出曲线（起步更快、落定更柔顺），用于切页 Crossfade 与下拉展开动画。
-#[inline]
-pub fn ease_out_quint(t: f32) -> f32 {
-    let x = 1.0 - t.clamp(0.0, 1.0);
-    let x2 = x * x;
-    1.0 - x2 * x2 * x
-}
-
-/// 计算帧率无关的指数阻尼插值系数（`dt` 自动钳制在 0..=50ms，避免切后台后跳帧）。
-#[inline]
-pub fn damp_factor(speed: f32, dt_secs: f32) -> f32 {
-    let dt = dt_secs.clamp(0.0, 0.05);
-    (1.0 - (-speed.max(0.0) * dt).exp()).clamp(0.0, 1.0)
-}
-
-/// 计算自 `start` 起的归一化动画进度（0.0..=1.0）。
-#[inline]
-pub fn anim_progress(start: Instant, duration_ms: u64) -> f32 {
-    if duration_ms == 0 {
-        return 1.0;
-    }
-    (start.elapsed().as_secs_f32() / (duration_ms as f32 / 1000.0)).clamp(0.0, 1.0)
 }
 
 /// 全局统一主题色板。按钮与边框的默认值会由设置中心配置覆盖。
@@ -408,21 +376,6 @@ mod tests {
         assert_eq!(ThemeMode::from_key("dark"), ThemeMode::Dark);
         assert_eq!(ThemeMode::from_key("SYSTEM"), ThemeMode::System);
         assert_eq!(ThemeMode::from_key("unknown"), ThemeMode::Light);
-    }
-
-    #[test]
-    fn ease_out_cubic_bounds_and_monotonic() {
-        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-5);
-        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-5);
-        assert!(ease_out_cubic(0.5) > 0.5);
-        assert!(ease_out_cubic(0.25) < ease_out_cubic(0.75));
-        assert_eq!(ease_out_cubic(-1.0), 0.0);
-        assert_eq!(ease_out_cubic(2.0), 1.0);
-        assert!(ease_out_quint(0.5) > ease_out_cubic(0.5));
-        assert!((ease_out_quint(1.0) - 1.0).abs() < 1e-5);
-        assert!(damp_factor(18.0, 0.0) == 0.0);
-        assert!(damp_factor(18.0, 0.016) > 0.2 && damp_factor(18.0, 0.016) < 0.3);
-        assert!((damp_factor(18.0, 10.0) - damp_factor(18.0, 0.05)).abs() < 1e-6);
     }
 
     #[test]

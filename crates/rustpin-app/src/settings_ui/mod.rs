@@ -13,7 +13,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
-use std::time::Instant;
 
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
@@ -58,7 +57,7 @@ use crate::floating_ui::{
 };
 use crate::icons::{draw_app_icon, draw_refresh_icon, draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
-use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
+use crate::text::{measure_text_width, FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme;
 use crate::updater::{
     cached_available_update, check_latest_release, download_and_install,
@@ -74,15 +73,11 @@ const WM_AI_TEST_DONE: u32 = WM_USER + 61;
 /// 设置页内检查更新导致新版本状态变化时，通知主控制器刷新托盘提示。
 pub const WM_UPDATE_STATE_CHANGED: u32 = WM_USER + 142;
 const TIMER_UPDATE: usize = 103;
-const TIMER_ANIM: usize = 104;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EC_LEFTMARGIN: usize = 0x0001;
 const EC_RIGHTMARGIN: usize = 0x0002;
-const DROPDOWN_ANIM_MS: u64 = 155;
-const ANIM_TICK_MS: u32 = 10;
-const SCROLL_DAMP_SPEED: f32 = 17.5;
 const TIMER_NOTICE_HIDE: usize = 101;
 const TIMER_RESET_CONFIRM: usize = 102;
 const NOTICE_DURATION_MS: u32 = 3500;
@@ -403,19 +398,12 @@ struct SettingsState {
     recording_hotkey: Option<HotkeyTarget>,
     tab: SettingsTab,
     scroll_y: i32,
-    /// 连续浮点滚动位置与目标位置（帧率无关指数阻尼逼近，兼容触控板细粒度滚动）。
-    scroll_pos: f32,
-    scroll_target: f32,
-    scroll_anim_active: bool,
     max_scroll: i32,
     scrollbar_track: Option<PhysicalRect>,
     scrollbar_thumb: Option<PhysicalRect>,
     dragging_scrollbar: Option<(i32, i32)>,
     hovered: Option<ControlId>,
     open_dropdown: Option<(DropdownId, PhysicalRect)>,
-    dropdown_anim_start: Option<Instant>,
-    anim_last_tick: Option<Instant>,
-    anim_timer_active: bool,
     focused_input: Option<InputId>,
     tracking: bool,
     confirm_reset: bool,
@@ -475,21 +463,6 @@ fn sync_edit_brush(st: &mut SettingsState) {
         st.edit_bg_dark = dark;
         let _ = InvalidateRect(st.inline_edit, None, true);
     }
-}
-
-fn ensure_anim_timer(st: &mut SettingsState) {
-    if !st.anim_timer_active {
-        st.anim_last_tick = Some(Instant::now());
-        unsafe {
-            if SetTimer(st.hwnd, TIMER_ANIM, ANIM_TICK_MS, None) != 0 {
-                st.anim_timer_active = true;
-            }
-        }
-    }
-}
-
-fn has_active_animation(st: &SettingsState) -> bool {
-    st.scroll_anim_active || (st.open_dropdown.is_some() && st.dropdown_anim_start.is_some())
 }
 
 fn notify_controller_update_state() {
@@ -776,18 +749,12 @@ fn open_settings_window_inner(
             recording_hotkey: None,
             tab: initial_tab.unwrap_or(SettingsTab::System),
             scroll_y: 0,
-            scroll_pos: 0.0,
-            scroll_target: 0.0,
-            scroll_anim_active: false,
             max_scroll: 0,
             scrollbar_track: None,
             scrollbar_thumb: None,
             dragging_scrollbar: None,
             hovered: None,
             open_dropdown: None,
-            dropdown_anim_start: None,
-            anim_last_tick: None,
-            anim_timer_active: false,
             focused_input: None,
             tracking: false,
             confirm_reset: false,
@@ -1050,11 +1017,6 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     let content_x = side_w + pt.content_pad;
     let content_w = (w - side_w - pt.content_pad * 2 - scrollbar_reserve).max(320);
 
-    let dropdown_progress = st
-        .dropdown_anim_start
-        .map(|start| theme::anim_progress(start, DROPDOWN_ANIM_MS))
-        .unwrap_or(1.0);
-
     st.hits.clear();
     let mut texts = Vec::with_capacity(56);
 
@@ -1073,30 +1035,20 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         let nav_step = nav_h + nav_gap;
         let nav_w = (side_w - nav_pad * 2).max(60);
 
-        // 顶部迷你品牌卡片
+        // 顶部迷你品牌区（图标扁平直绘，不加突出卡片与阴影）
         let brand_y = (16.0 * s).round() as i32;
-        let brand_sz = (36.0 * s).round().max(24.0) as u32;
-        let brand_box = PhysicalRect::new(
-            nav_pad + (4.0 * s).round() as i32,
-            brand_y,
-            brand_sz,
-            brand_sz,
-        );
-        surface.draw_soft_shadow(brand_box, 9.0 * s, (2.0 * s).round() as i32);
-        surface.fill_rounded_rect(brand_box, 9.0 * s, pal.surface);
-        surface.stroke_rounded_rect(brand_box, 9.0 * s, 1.0, pt.border);
-        let brand_icon_pad = (6.0 * s).round() as i32;
-        let brand_icon_sz = (brand_sz as i32 - brand_icon_pad * 2).max(12) as u32;
+        let brand_sz = (32.0 * s).round().max(24.0) as u32;
+        let brand_x = nav_pad + (6.0 * s).round() as i32;
         draw_app_icon(
             &mut surface,
             PhysicalRect::new(
-                brand_box.x + brand_icon_pad,
-                brand_box.y + brand_icon_pad,
-                brand_icon_sz,
-                brand_icon_sz,
+                brand_x,
+                brand_y + (2.0 * s).round() as i32,
+                brand_sz,
+                brand_sz,
             ),
         );
-        let brand_tx = brand_box.right() + (10.0 * s).round() as i32;
+        let brand_tx = brand_x + brand_sz as i32 + (10.0 * s).round() as i32;
         let brand_tw = (side_w - brand_tx - nav_pad).max(40);
         texts.push(TextRun {
             x: brand_tx,
@@ -1132,30 +1084,36 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
                 surface.fill_rounded_rect(rect, 9.0 * s, pal.hover);
             }
             let fg = if active { pal.accent_text } else { pal.text };
+            let label_style = if active {
+                TextStyle::UiBodySemibold
+            } else {
+                TextStyle::UiBody
+            };
+            let icon_w = (16.0 * s).round() as i32;
+            let icon_gap = (8.0 * s).round() as i32;
+            let label_w = measure_text_width(tab.label(), label_style, s).ceil() as i32;
+            let group_w = icon_w + icon_gap + label_w;
+            let group_x = rect.x + (rect.width as i32 - group_w) / 2;
             draw_tab_icon(
                 &mut surface,
                 tab,
-                rect.x as f32 + 22.0 * s,
+                group_x as f32 + icon_w as f32 * 0.5,
                 rect.y as f32 + rect.height as f32 * 0.5,
                 s,
                 fg,
             );
             texts.push(TextRun {
-                x: rect.x + (40.0 * s).round() as i32,
+                x: group_x + icon_w + icon_gap,
                 y: rect.y,
-                width: (nav_w - (48.0 * s).round() as i32).max(40),
+                width: label_w,
                 height: nav_h,
                 text: tab.label().into(),
-                style: if active {
-                    TextStyle::UiBodySemibold
-                } else {
-                    TextStyle::UiBody
-                },
+                style: label_style,
                 align: TextAlign::Left,
                 color: fg,
             });
             if tab == SettingsTab::About && has_update_badge {
-                let dot_cx = rect.right() as f32 - 16.0 * s;
+                let dot_cx = rect.right() as f32 - 14.0 * s;
                 let dot_cy = rect.y as f32 + rect.height as f32 * 0.5;
                 let dot_r = 4.0 * s;
                 surface.fill_circle(dot_cx, dot_cy, dot_r, UPDATE_BADGE_RED);
@@ -1211,15 +1169,26 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             id: ControlId::ResetDefaults,
             rect: reset_rect,
         });
+        let ver_text = format!("v{}", crate::updater::CURRENT_VERSION);
+        let ver_pad_x = (10.0 * s).round() as i32;
+        let ver_tw = measure_text_width(&ver_text, TextStyle::MonoSemibold, s).ceil() as i32;
+        let ver_tag_w = (ver_tw + ver_pad_x * 2).min(nav_w);
+        let ver_tag_h = (22.0 * s).round() as i32;
+        let ver_tag_x = (side_w - ver_tag_w) / 2;
+        let ver_tag_y = h - nav_pad - ver_tag_h;
+        let ver_tag_rc =
+            PhysicalRect::new(ver_tag_x, ver_tag_y, ver_tag_w as u32, ver_tag_h as u32);
+        surface.fill_rounded_rect(ver_tag_rc, ver_tag_h as f32 * 0.5, pal.hover);
+        surface.stroke_rounded_rect(ver_tag_rc, ver_tag_h as f32 * 0.5, 1.0, pal.border);
         texts.push(TextRun {
-            x: nav_pad + (4.0 * s).round() as i32,
-            y: h - nav_pad - ver_h,
-            width: nav_w,
-            height: ver_h,
-            text: format!("v{}", crate::updater::CURRENT_VERSION),
-            style: TextStyle::MonoRegular,
-            align: TextAlign::Left,
-            color: pal.text_hint,
+            x: ver_tag_rc.x,
+            y: ver_tag_rc.y,
+            width: ver_tag_rc.width as i32,
+            height: ver_tag_rc.height as i32,
+            text: ver_text,
+            style: TextStyle::MonoSemibold,
+            align: TextAlign::Center,
+            color: pal.text_muted,
         });
 
         // 3. 右侧可滚动内容区（按分页分发渲染）
@@ -1257,12 +1226,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
 
         let total_content_h = cy + st.scroll_y + (28.0 * s).round() as i32;
         st.max_scroll = (total_content_h - h).max(0);
-        let max_f = st.max_scroll as f32;
-        if st.scroll_target > max_f {
-            st.scroll_target = max_f;
-        }
-        if st.scroll_pos > max_f {
-            st.scroll_pos = max_f;
+        if st.scroll_y > st.max_scroll {
             st.scroll_y = st.max_scroll;
         }
 
@@ -1295,7 +1259,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
                 .round()
                 .clamp(32.0 * s, sb_h as f32) as i32;
             let travel = (sb_h - thumb_h).max(1);
-            let frac = (st.scroll_pos / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
+            let frac = (st.scroll_y as f32 / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
             let thumb_y = sb_y + (frac * travel as f32).round() as i32;
             st.scrollbar_track = Some(PhysicalRect::new(
                 sb_x - 3,
@@ -1316,7 +1280,27 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         }
     }
 
-    // 4. 第二阶段顶层合成：吸顶标题栏 + 可视化滚动条 + 悬浮下拉选项菜单
+    // 4. 第二阶段顶层合成：吸顶标题栏 + 可视化滚动条 + 悬浮下拉选项菜单 + 悬浮文字提示
+    let hover_tooltip = if st.open_dropdown.is_none() && st.tab == SettingsTab::About {
+        st.hovered.and_then(|id| {
+            let tip = match id {
+                ControlId::ImportConfig => "从 TOML 文件导入配置",
+                ControlId::ExportConfig => "将当前配置导出为 TOML 文件",
+                ControlId::BrowseDataDir => "点击修改配置与数据根目录（同时更新保存路径）",
+                ControlId::ExportLog => "导出诊断日志以便排查问题",
+                ControlId::OpenReleases => "在浏览器中查看版本更新日志",
+                ControlId::OpenCommunity => "打开用户交流文档",
+                _ => return None,
+            };
+            st.hits
+                .iter()
+                .rev()
+                .find(|h| h.id == id)
+                .map(|h| (h.rect, tip))
+        })
+    } else {
+        None
+    };
     let snap = OverlaySnapshot {
         width: w,
         height: h,
@@ -1332,7 +1316,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         scrollbar_thumb: st.scrollbar_thumb,
         dragging_sb: st.dragging_scrollbar.is_some(),
         open_dropdown: st.open_dropdown,
-        dropdown_progress,
+        hover_tooltip,
         hovered: st.hovered,
         config: &st.config,
     };
@@ -1434,7 +1418,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         st.width = nw;
                         st.height = nh;
                         st.open_dropdown = None;
-                        st.dropdown_anim_start = None;
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
                             hide_edit = Some(st.inline_edit);
@@ -1477,9 +1460,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             let next = (start_scroll + delta_scroll).clamp(0, st.max_scroll);
                             if next != st.scroll_y {
                                 st.scroll_y = next;
-                                st.scroll_pos = next as f32;
-                                st.scroll_target = next as f32;
-                                st.scroll_anim_active = false;
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
@@ -1516,45 +1496,7 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    if timer_id == TIMER_ANIM {
-                        let now = Instant::now();
-                        let dt = st
-                            .anim_last_tick
-                            .replace(now)
-                            .map(|prev| now.duration_since(prev).as_secs_f32())
-                            .unwrap_or(0.016);
-                        let mut dirty = false;
-
-                        if let Some(start) = st.dropdown_anim_start {
-                            dirty = true;
-                            if theme::anim_progress(start, DROPDOWN_ANIM_MS) >= 1.0 {
-                                st.dropdown_anim_start = None;
-                            }
-                        }
-                        if st.scroll_anim_active {
-                            let max_f = st.max_scroll as f32;
-                            st.scroll_target = st.scroll_target.clamp(0.0, max_f);
-                            let diff = st.scroll_target - st.scroll_pos;
-                            if diff.abs() <= 0.35 {
-                                st.scroll_pos = st.scroll_target;
-                                st.scroll_y = st.scroll_pos.round() as i32;
-                                st.scroll_anim_active = false;
-                            } else {
-                                st.scroll_pos += diff * theme::damp_factor(SCROLL_DAMP_SPEED, dt);
-                                st.scroll_pos = st.scroll_pos.clamp(0.0, max_f);
-                                st.scroll_y = st.scroll_pos.round() as i32;
-                            }
-                            dirty = true;
-                        }
-                        if !has_active_animation(st) {
-                            let _ = KillTimer(hwnd, TIMER_ANIM);
-                            st.anim_timer_active = false;
-                            st.anim_last_tick = None;
-                        }
-                        if dirty {
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                    } else if timer_id == TIMER_NOTICE_HIDE {
+                    if timer_id == TIMER_NOTICE_HIDE {
                         let _ = KillTimer(hwnd, TIMER_NOTICE_HIDE);
                         if st.recording_hotkey.is_none() && st.saved_notice.take().is_some() {
                             let _ = InvalidateRect(hwnd, None, false);
@@ -1632,24 +1574,15 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut hide_edit: Option<HWND> = None;
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    if st.open_dropdown.is_some() {
-                        st.open_dropdown = None;
-                        st.dropdown_anim_start = None;
-                    }
-                    // 按精确 delta/120 累积目标位置，兼顾传统鼠标滚轮与触控板细粒度平滑滚动。
-                    let wheel_px = (delta as f32 / 120.0) * 96.0 * st.scale;
-                    let max_f = st.max_scroll as f32;
-                    let next_target = (st.scroll_target - wheel_px).clamp(0.0, max_f);
-                    if (next_target - st.scroll_pos).abs() > 0.35
-                        || (next_target - st.scroll_target).abs() > 0.01
-                    {
+                    st.open_dropdown = None;
+                    let wheel_px = ((delta as f32 / 120.0) * 96.0 * st.scale).round() as i32;
+                    let next = (st.scroll_y - wheel_px).clamp(0, st.max_scroll);
+                    if next != st.scroll_y {
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
                             hide_edit = Some(st.inline_edit);
                         }
-                        st.scroll_target = next_target;
-                        st.scroll_anim_active = true;
-                        ensure_anim_timer(st);
+                        st.scroll_y = next;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -1698,37 +1631,26 @@ unsafe extern "system" fn settings_wnd_proc(
                                     (pt.y - track.y - thumb.height as i32 / 2).clamp(0, travel);
                                 st.scroll_y = ((rel as f32 / travel as f32) * st.max_scroll as f32)
                                     .round() as i32;
-                                st.scroll_pos = st.scroll_y as f32;
-                                st.scroll_target = st.scroll_y as f32;
-                                st.scroll_anim_active = false;
                                 st.dragging_scrollbar = Some((pt.y, st.scroll_y));
                                 start_sb_capture = true;
                             }
                         }
                         Some((ControlId::DropdownOption(dd_id, idx), _)) => {
                             st.open_dropdown = None;
-                            st.dropdown_anim_start = None;
                             apply_dropdown_choice(st, dd_id, idx);
                         }
                         Some((ControlId::Dropdown(dd_id), rect)) => {
                             if st.open_dropdown.is_some_and(|(cur, _)| cur == dd_id) {
                                 st.open_dropdown = None;
-                                st.dropdown_anim_start = None;
                             } else {
                                 st.open_dropdown = Some((dd_id, rect));
-                                st.dropdown_anim_start = Some(Instant::now());
-                                ensure_anim_timer(st);
                             }
                         }
                         Some((ControlId::Tab(tab), _)) => {
                             st.open_dropdown = None;
-                            st.dropdown_anim_start = None;
                             if st.tab != tab {
                                 st.tab = tab;
                                 st.scroll_y = 0;
-                                st.scroll_pos = 0.0;
-                                st.scroll_target = 0.0;
-                                st.scroll_anim_active = false;
                             }
                         }
                         Some((ControlId::CheckAutoStart, _)) => {
@@ -2073,7 +1995,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         None => {
                             st.open_dropdown = None;
-                            st.dropdown_anim_start = None;
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -2165,7 +2086,6 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_UPDATE);
-            let _ = KillTimer(hwnd, TIMER_ANIM);
             let _ = KillTimer(hwnd, TIMER_NOTICE_HIDE);
             let _ = KillTimer(hwnd, TIMER_RESET_CONFIRM);
             let resources = SETTINGS_WIN.with(|slot| {
@@ -2239,7 +2159,6 @@ fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) 
             } else if vk == VK_ESCAPE.0 {
                 handled = true;
                 st.open_dropdown = None;
-                st.dropdown_anim_start = None;
                 clear_reset_confirm(st);
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);

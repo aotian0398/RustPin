@@ -17,13 +17,12 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, P
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, KillTimer,
-    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, LWA_ALPHA, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -41,8 +40,6 @@ use crate::theme::{
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingToastWindow");
 const TIMER_DISMISS: usize = 1;
-const TIMER_TOAST_ANIM: usize = 2;
-const TOAST_ANIM_MS: u64 = 165;
 const DISMISS_MS: u32 = 4500;
 static REGISTER_TOAST: Once = Once::new();
 
@@ -61,8 +58,6 @@ impl ToastAction {
 
 struct ToastState {
     hwnd: HWND,
-    base_x: i32,
-    base_y: i32,
     width: i32,
     height: i32,
     scale: f32,
@@ -74,7 +69,6 @@ struct ToastState {
     hovered: bool,
     close_hovered: bool,
     tracking: bool,
-    enter_start: Option<Instant>,
 }
 
 /// 计算通知卡片右上角关闭按钮区域（位于标题行右侧、副标题行上方，互不遮挡）。
@@ -94,7 +88,6 @@ pub fn close_toast() {
     if let Some(st) = old {
         unsafe {
             let _ = KillTimer(st.hwnd, TIMER_DISMISS);
-            let _ = KillTimer(st.hwnd, TIMER_TOAST_ANIM);
             let _ = DestroyWindow(st.hwnd);
         }
     }
@@ -165,7 +158,6 @@ fn show_toast_positioned(
         (work.right - width - margin, work.bottom - height - margin)
     };
 
-    let slide_px = (12.0 * scale).round() as i32;
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -173,7 +165,7 @@ fn show_toast_positioned(
             w!("RustPin 通知"),
             WS_POPUP,
             x,
-            y + slide_px,
+            y,
             width,
             height,
             None,
@@ -190,8 +182,6 @@ fn show_toast_positioned(
 
     let state = ToastState {
         hwnd,
-        base_x: x,
-        base_y: y,
         width,
         height,
         scale,
@@ -203,15 +193,13 @@ fn show_toast_positioned(
         hovered: false,
         close_hovered: false,
         tracking: false,
-        enter_start: Some(Instant::now()),
     };
     ACTIVE_TOAST.with(|slot| *slot.borrow_mut() = Some(state));
 
     unsafe {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
-        SetTimer(hwnd, TIMER_TOAST_ANIM, 16, None);
         SetTimer(hwnd, TIMER_DISMISS, dismiss_ms, None);
     }
 }
@@ -467,35 +455,6 @@ unsafe extern "system" fn toast_wnd_proc(
         }
         WM_RBUTTONUP => {
             close_toast();
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == TIMER_TOAST_ANIM => {
-            ACTIVE_TOAST.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    if let Some(start) = st.enter_start {
-                        let p = theme::anim_progress(start, TOAST_ANIM_MS);
-                        let e = theme::ease_out_cubic(p);
-                        let alpha = (20.0 + 235.0 * e).round().clamp(0.0, 255.0) as u8;
-                        let offset_y = ((1.0 - e) * 12.0 * st.scale).round() as i32;
-                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            st.base_x,
-                            st.base_y + offset_y,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
-                        );
-                        if p >= 1.0 {
-                            st.enter_start = None;
-                            let _ = KillTimer(hwnd, TIMER_TOAST_ANIM);
-                        }
-                    } else {
-                        let _ = KillTimer(hwnd, TIMER_TOAST_ANIM);
-                    }
-                }
-            });
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_DISMISS => {

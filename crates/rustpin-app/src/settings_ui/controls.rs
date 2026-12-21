@@ -15,7 +15,7 @@ use crate::floating_ui::{
 };
 use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
 use crate::render::Surface;
-use crate::text::{TextAlign, TextRun, TextStyle};
+use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{self, PanelTheme, DANGER, WHITE};
 
 use super::{
@@ -500,12 +500,12 @@ pub(super) struct OverlaySnapshot<'a> {
     pub scrollbar_thumb: Option<PhysicalRect>,
     pub dragging_sb: bool,
     pub open_dropdown: Option<(DropdownId, PhysicalRect)>,
-    pub dropdown_progress: f32,
+    pub hover_tooltip: Option<(PhysicalRect, &'static str)>,
     pub hovered: Option<ControlId>,
     pub config: &'a AppConfig,
 }
 
-/// 第二阶段顶层合成：依次绘制吸顶标题栏、现代半透明滚动条与带展开动画的悬浮下拉菜单。
+/// 第二阶段顶层合成：依次绘制吸顶标题栏、现代半透明滚动条、悬浮下拉菜单与轻量文字提示气泡。
 pub(super) fn draw_overlay_layer(
     snap: &OverlaySnapshot<'_>,
     overlay_surface: &mut Surface<'_>,
@@ -622,201 +622,216 @@ pub(super) fn draw_overlay_layer(
     }
 
     // 3. 顶层悬浮下拉选项菜单
-    let Some((dd_id, anchor)) = snap.open_dropdown else {
-        return;
-    };
-    let cfg = snap.config;
-    let (labels, selected_idx): (Vec<&str>, usize) = match dd_id {
-        DropdownId::ThemeMode => (
-            THEME_MODE_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            THEME_MODE_OPTIONS
-                .iter()
-                .position(|(k, _)| *k == cfg.theme_mode)
-                .unwrap_or(2),
-        ),
-        DropdownId::HistoryLimit => (
-            HISTORY_LIMIT_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            HISTORY_LIMIT_OPTIONS
-                .iter()
-                .position(|(v, _)| *v == cfg.history_limit)
-                .unwrap_or(1),
-        ),
-        DropdownId::SnapMode => (
-            SNAP_MODE_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            usize::from(cfg.default_window_snap),
-        ),
-        DropdownId::PinCardStyle => (
-            PIN_CARD_STYLE_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            PIN_CARD_STYLE_OPTIONS
-                .iter()
-                .position(|(k, _)| *k == cfg.pin_card_style)
-                .unwrap_or(0),
-        ),
-        DropdownId::PinDoubleClick => (
-            PIN_DBLCLK_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            PIN_DBLCLK_OPTIONS
-                .iter()
-                .position(|(k, _)| *k == cfg.pin_double_click)
-                .unwrap_or(0),
-        ),
-        DropdownId::SaveNameFormat => (
-            SAVE_NAME_FORMAT_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            SAVE_NAME_FORMAT_OPTIONS
-                .iter()
-                .position(|(k, _)| *k == cfg.save_name_format)
-                .unwrap_or(0),
-        ),
-        DropdownId::AnnoThickness => (
-            ANNO_THICKNESS_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            ANNO_THICKNESS_OPTIONS
-                .iter()
-                .position(|(v, _)| *v == cfg.annotation.thickness)
-                .unwrap_or(2),
-        ),
-        DropdownId::AnnoTextSize => (
-            ANNO_TEXT_SIZE_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            ANNO_TEXT_SIZE_OPTIONS
-                .iter()
-                .position(|(v, _)| *v == cfg.annotation.text_size)
-                .unwrap_or(1),
-        ),
-        DropdownId::AnnoCornerRadius => (
-            ANNO_CORNER_RADIUS_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            ANNO_CORNER_RADIUS_OPTIONS
-                .iter()
-                .position(|(v, _)| *v == cfg.annotation.shape_corner_radius)
-                .unwrap_or(0),
-        ),
-        DropdownId::WatermarkAngle => (
-            WATERMARK_ANGLE_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            WATERMARK_ANGLE_OPTIONS
-                .iter()
-                .position(|(v, _)| *v == cfg.annotation.watermark_angle)
-                .unwrap_or(0),
-        ),
-        DropdownId::WatermarkOpacity => (
-            WATERMARK_OPACITY_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            WATERMARK_OPACITY_OPTIONS
-                .iter()
-                .position(|(v, _)| *v == cfg.annotation.watermark_opacity)
-                .unwrap_or(1),
-        ),
-        DropdownId::OcrEngine => (
-            OCR_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            OCR_OPTIONS
-                .iter()
-                .position(|(k, _)| *k == cfg.ocr_engine)
-                .unwrap_or(0),
-        ),
-        DropdownId::PpOcrModel => (
-            PP_OCR_MODEL_OPTIONS
-                .iter()
-                .map(|(_, label)| *label)
-                .collect(),
-            PP_OCR_MODEL_OPTIONS
-                .iter()
-                .position(|(key, _)| *key == cfg.pp_ocr_model_size)
-                .unwrap_or(0),
-        ),
-        DropdownId::AiProtocol => (
-            AI_PROTOCOL_OPTIONS.iter().map(|(_, l)| *l).collect(),
-            AI_PROTOCOL_OPTIONS
-                .iter()
-                .position(|(k, _)| *k == cfg.ai_ocr_protocol)
-                .unwrap_or(0),
-        ),
-        DropdownId::UpdateInterval => (
-            UPDATE_INTERVAL_OPTIONS
-                .iter()
-                .map(|(_, label)| *label)
-                .collect(),
-            UPDATE_INTERVAL_OPTIONS
-                .iter()
-                .position(|(key, _)| *key == cfg.update_check_interval)
-                .unwrap_or(0),
-        ),
-        DropdownId::UpdateSource => (
-            UPDATE_SOURCE_OPTIONS
-                .iter()
-                .map(|(_, label)| *label)
-                .collect(),
-            UPDATE_SOURCE_OPTIONS
-                .iter()
-                .position(|(key, _)| *key == cfg.update_source)
-                .unwrap_or(0),
-        ),
-    };
+    if let Some((dd_id, anchor)) = snap.open_dropdown {
+        let cfg = snap.config;
+        let (labels, selected_idx): (Vec<&str>, usize) = match dd_id {
+            DropdownId::ThemeMode => (
+                THEME_MODE_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                THEME_MODE_OPTIONS
+                    .iter()
+                    .position(|(k, _)| *k == cfg.theme_mode)
+                    .unwrap_or(2),
+            ),
+            DropdownId::HistoryLimit => (
+                HISTORY_LIMIT_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                HISTORY_LIMIT_OPTIONS
+                    .iter()
+                    .position(|(v, _)| *v == cfg.history_limit)
+                    .unwrap_or(1),
+            ),
+            DropdownId::SnapMode => (
+                SNAP_MODE_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                usize::from(cfg.default_window_snap),
+            ),
+            DropdownId::PinCardStyle => (
+                PIN_CARD_STYLE_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                PIN_CARD_STYLE_OPTIONS
+                    .iter()
+                    .position(|(k, _)| *k == cfg.pin_card_style)
+                    .unwrap_or(0),
+            ),
+            DropdownId::PinDoubleClick => (
+                PIN_DBLCLK_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                PIN_DBLCLK_OPTIONS
+                    .iter()
+                    .position(|(k, _)| *k == cfg.pin_double_click)
+                    .unwrap_or(0),
+            ),
+            DropdownId::SaveNameFormat => (
+                SAVE_NAME_FORMAT_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                SAVE_NAME_FORMAT_OPTIONS
+                    .iter()
+                    .position(|(k, _)| *k == cfg.save_name_format)
+                    .unwrap_or(0),
+            ),
+            DropdownId::AnnoThickness => (
+                ANNO_THICKNESS_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                ANNO_THICKNESS_OPTIONS
+                    .iter()
+                    .position(|(v, _)| *v == cfg.annotation.thickness)
+                    .unwrap_or(2),
+            ),
+            DropdownId::AnnoTextSize => (
+                ANNO_TEXT_SIZE_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                ANNO_TEXT_SIZE_OPTIONS
+                    .iter()
+                    .position(|(v, _)| *v == cfg.annotation.text_size)
+                    .unwrap_or(1),
+            ),
+            DropdownId::AnnoCornerRadius => (
+                ANNO_CORNER_RADIUS_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                ANNO_CORNER_RADIUS_OPTIONS
+                    .iter()
+                    .position(|(v, _)| *v == cfg.annotation.shape_corner_radius)
+                    .unwrap_or(0),
+            ),
+            DropdownId::WatermarkAngle => (
+                WATERMARK_ANGLE_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                WATERMARK_ANGLE_OPTIONS
+                    .iter()
+                    .position(|(v, _)| *v == cfg.annotation.watermark_angle)
+                    .unwrap_or(0),
+            ),
+            DropdownId::WatermarkOpacity => (
+                WATERMARK_OPACITY_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                WATERMARK_OPACITY_OPTIONS
+                    .iter()
+                    .position(|(v, _)| *v == cfg.annotation.watermark_opacity)
+                    .unwrap_or(1),
+            ),
+            DropdownId::OcrEngine => (
+                OCR_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                OCR_OPTIONS
+                    .iter()
+                    .position(|(k, _)| *k == cfg.ocr_engine)
+                    .unwrap_or(0),
+            ),
+            DropdownId::PpOcrModel => (
+                PP_OCR_MODEL_OPTIONS
+                    .iter()
+                    .map(|(_, label)| *label)
+                    .collect(),
+                PP_OCR_MODEL_OPTIONS
+                    .iter()
+                    .position(|(key, _)| *key == cfg.pp_ocr_model_size)
+                    .unwrap_or(0),
+            ),
+            DropdownId::AiProtocol => (
+                AI_PROTOCOL_OPTIONS.iter().map(|(_, l)| *l).collect(),
+                AI_PROTOCOL_OPTIONS
+                    .iter()
+                    .position(|(k, _)| *k == cfg.ai_ocr_protocol)
+                    .unwrap_or(0),
+            ),
+            DropdownId::UpdateInterval => (
+                UPDATE_INTERVAL_OPTIONS
+                    .iter()
+                    .map(|(_, label)| *label)
+                    .collect(),
+                UPDATE_INTERVAL_OPTIONS
+                    .iter()
+                    .position(|(key, _)| *key == cfg.update_check_interval)
+                    .unwrap_or(0),
+            ),
+            DropdownId::UpdateSource => (
+                UPDATE_SOURCE_OPTIONS
+                    .iter()
+                    .map(|(_, label)| *label)
+                    .collect(),
+                UPDATE_SOURCE_OPTIONS
+                    .iter()
+                    .position(|(key, _)| *key == cfg.update_source)
+                    .unwrap_or(0),
+            ),
+        };
 
-    let pad = (6.0 * s).round() as i32;
-    let row_h = (34.0 * s).round() as i32;
-    let pop_h = pad * 2 + row_h * labels.len() as i32;
-    let open_below = anchor.bottom() + 4 + pop_h <= snap.height - 8;
-    let target_y = if open_below {
-        anchor.bottom() + 4
-    } else {
-        (anchor.y - 4 - pop_h).max(snap.header_h + 4)
-    };
-    let t = theme::ease_out_quint(snap.dropdown_progress);
-    let slide = ((1.0 - t) * 8.0 * s).round() as i32;
-    let pop_y = if open_below {
-        target_y - slide
-    } else {
-        target_y + slide
-    };
-    let anim_h = (pop_h as f32 * (0.76 + 0.24 * t)).round().max(row_h as f32) as i32;
-    let draw_y = if open_below {
-        pop_y
-    } else {
-        pop_y + (pop_h - anim_h)
-    };
-    let pop_rect = PhysicalRect::new(anchor.x, draw_y, anchor.width, anim_h as u32);
-    let card_alpha = (t * 255.0).round().clamp(140.0, 255.0) as u8;
-    let card_bg = Rgba {
-        a: card_alpha,
-        ..pal.surface
-    };
-    let card_border = Rgba {
-        a: card_alpha,
-        ..pt.border
-    };
-    overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
-    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, card_bg);
-    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, card_border);
+        let pad = (6.0 * s).round() as i32;
+        let row_h = (34.0 * s).round() as i32;
+        let pop_h = pad * 2 + row_h * labels.len() as i32;
+        let open_below = anchor.bottom() + 4 + pop_h <= snap.height - 8;
+        let pop_y = if open_below {
+            anchor.bottom() + 4
+        } else {
+            (anchor.y - 4 - pop_h).max(snap.header_h + 4)
+        };
+        let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
+        overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
+        overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, pal.surface);
+        overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
 
-    for (i, label) in labels.iter().enumerate() {
-        let opt_rect = PhysicalRect::new(
-            pop_rect.x + pad,
-            target_y + pad + i as i32 * row_h - if open_below { slide } else { -slide },
-            (pop_rect.width as i32 - pad * 2).max(20) as u32,
-            row_h as u32,
-        );
-        // 动画展开期间跳过尚未落入菜单框内的选项文本，避免溢出穿模。
-        if opt_rect.y < pop_rect.y || opt_rect.bottom() > pop_rect.bottom() + 1 {
-            continue;
+        for (i, label) in labels.iter().enumerate() {
+            let opt_rect = PhysicalRect::new(
+                pop_rect.x + pad,
+                pop_rect.y + pad + i as i32 * row_h,
+                (pop_rect.width as i32 - pad * 2).max(20) as u32,
+                row_h as u32,
+            );
+            let id = ControlId::DropdownOption(dd_id, i);
+            let is_sel = i == selected_idx;
+            let is_hov = snap.hovered == Some(id);
+            if is_sel {
+                overlay_surface.fill_rounded_rect(
+                    opt_rect,
+                    6.0 * s,
+                    snap.config.theme_accent_rgba(),
+                );
+            } else if is_hov {
+                overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pal.hover);
+            }
+            overlay_texts.push(TextRun {
+                x: opt_rect.x + (10.0 * s).round() as i32,
+                y: opt_rect.y,
+                width: (opt_rect.width as i32 - (20.0 * s).round() as i32).max(20),
+                height: row_h,
+                text: (*label).into(),
+                style: if is_sel {
+                    TextStyle::UiBodySemibold
+                } else {
+                    TextStyle::UiBody
+                },
+                align: TextAlign::LeftEllipsis,
+                color: if is_sel { WHITE } else { pal.text },
+            });
+            overlay_hits.push(HitItem { id, rect: opt_rect });
         }
-        let id = ControlId::DropdownOption(dd_id, i);
-        let is_sel = i == selected_idx;
-        let is_hov = snap.hovered == Some(id);
-        if is_sel {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, snap.config.theme_accent_rgba());
-        } else if is_hov {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pal.hover);
+        return;
+    }
+
+    // 4. 轻量悬浮提示气泡（用于 Element Plus 风格文字按钮的悬停说明）
+    if let Some((anchor, tip)) = snap.hover_tooltip {
+        let pad_x = (10.0 * s).round() as i32;
+        let tip_h = (26.0 * s).round() as i32;
+        let text_w = measure_text_width(tip, TextStyle::UiCaption, s).ceil() as i32;
+        let tip_w = (text_w + pad_x * 2).min((snap.width - 16).max(60));
+        let cx = anchor.x + anchor.width as i32 / 2;
+        let tip_x = (cx - tip_w / 2).clamp(8, (snap.width - tip_w - 8).max(8));
+        let gap = (6.0 * s).round() as i32;
+        let tip_y = if anchor.y - gap - tip_h >= snap.header_h + 4 {
+            anchor.y - gap - tip_h
+        } else {
+            (anchor.bottom() + gap).min((snap.height - tip_h - 6).max(0))
+        };
+        let tip_rect = PhysicalRect::new(tip_x, tip_y, tip_w as u32, tip_h as u32);
+        let tip_bg = if pal.is_dark {
+            Rgba::new(0x2F, 0x36, 0x44, 0xF5)
+        } else {
+            Rgba::new(0x1F, 0x23, 0x29, 0xEA)
+        };
+        overlay_surface.draw_soft_shadow(tip_rect, 6.0 * s, (2.0 * s).round() as i32);
+        overlay_surface.fill_rounded_rect(tip_rect, 6.0 * s, tip_bg);
+        if pal.is_dark {
+            overlay_surface.stroke_rounded_rect(tip_rect, 6.0 * s, 1.0, pt.border);
         }
         overlay_texts.push(TextRun {
-            x: opt_rect.x + (10.0 * s).round() as i32,
-            y: opt_rect.y,
-            width: (opt_rect.width as i32 - (20.0 * s).round() as i32).max(20),
-            height: row_h,
-            text: (*label).into(),
-            style: if is_sel {
-                TextStyle::UiBodySemibold
-            } else {
-                TextStyle::UiBody
-            },
-            align: TextAlign::LeftEllipsis,
-            color: if is_sel { WHITE } else { pal.text },
+            x: tip_rect.x + pad_x,
+            y: tip_rect.y,
+            width: (tip_rect.width as i32 - pad_x * 2).max(20),
+            height: tip_h,
+            text: tip.into(),
+            style: TextStyle::UiCaption,
+            align: TextAlign::Center,
+            color: WHITE,
         });
-        overlay_hits.push(HitItem { id, rect: opt_rect });
     }
 }
 

@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::time::Instant;
 
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
@@ -9,11 +8,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, KillTimer, RegisterClassW,
-    SetForegroundWindow, SetTimer, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MINMAXINFO,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, RegisterClassW,
+    SetForegroundWindow, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MINMAXINFO, SM_CXSCREEN,
+    SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
@@ -28,9 +27,6 @@ use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{self, PanelTheme, ACCENT};
 
 const HISTORY_CLASS: windows::core::PCWSTR = w!("RustPin.HistoryWindow");
-const TIMER_SCROLL_ANIM: usize = 0x4301;
-const SCROLL_ANIM_TICK_MS: u32 = 10;
-const SCROLL_DAMP_SPEED: f32 = 17.5;
 
 struct ThumbImage {
     w: usize,
@@ -67,10 +63,6 @@ struct HistoryWinState {
     selected: Option<usize>,
     hovered: Option<HistoryControl>,
     scroll_y: i32,
-    scroll_pos: f32,
-    scroll_target: f32,
-    scroll_anim_active: bool,
-    scroll_last_tick: Option<Instant>,
     max_scroll: i32,
     tracking: bool,
     toast: Option<&'static str>,
@@ -235,10 +227,6 @@ pub fn open_history_window() -> Result<(), PlatformError> {
         selected: None,
         hovered: None,
         scroll_y: 0,
-        scroll_pos: 0.0,
-        scroll_target: 0.0,
-        scroll_anim_active: false,
-        scroll_last_tick: None,
         max_scroll: 0,
         tracking: false,
         toast: None,
@@ -484,7 +472,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 .round()
                 .clamp(28.0 * s, sb_h as f32) as i32;
             let travel = (sb_h - thumb_h).max(1);
-            let frac = (st.scroll_pos / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
+            let frac = (st.scroll_y as f32 / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
             let thumb_y = sb_y + (frac * travel as f32).round() as i32;
             surface.fill_rounded_rect(
                 PhysicalRect::new(sb_x, thumb_y, sb_w as u32, thumb_h as u32),
@@ -810,54 +798,14 @@ unsafe extern "system" fn history_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_TIMER if wparam.0 == TIMER_SCROLL_ANIM => {
-            HISTORY_WIN.with(|slot| {
-                if let Some(st) = slot.borrow_mut().as_mut() {
-                    if st.scroll_anim_active {
-                        let now = Instant::now();
-                        let dt = st
-                            .scroll_last_tick
-                            .replace(now)
-                            .map(|prev| now.duration_since(prev).as_secs_f32())
-                            .unwrap_or(0.016);
-                        let max_f = st.max_scroll as f32;
-                        st.scroll_target = st.scroll_target.clamp(0.0, max_f);
-                        let diff = st.scroll_target - st.scroll_pos;
-                        if diff.abs() <= 0.35 {
-                            st.scroll_pos = st.scroll_target;
-                            st.scroll_y = st.scroll_pos.round() as i32;
-                            st.scroll_anim_active = false;
-                            st.scroll_last_tick = None;
-                            let _ = KillTimer(hwnd, TIMER_SCROLL_ANIM);
-                        } else {
-                            st.scroll_pos += diff * theme::damp_factor(SCROLL_DAMP_SPEED, dt);
-                            st.scroll_pos = st.scroll_pos.clamp(0.0, max_f);
-                            st.scroll_y = st.scroll_pos.round() as i32;
-                        }
-                        let _ = InvalidateRect(hwnd, None, false);
-                    } else {
-                        let _ = KillTimer(hwnd, TIMER_SCROLL_ANIM);
-                    }
-                }
-            });
-            LRESULT(0)
-        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
             HISTORY_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    let wheel_px = (delta as f32 / 120.0) * 108.0 * st.scale;
-                    let max_f = st.max_scroll as f32;
-                    let next_target = (st.scroll_target - wheel_px).clamp(0.0, max_f);
-                    if (next_target - st.scroll_pos).abs() > 0.35
-                        || (next_target - st.scroll_target).abs() > 0.01
-                    {
-                        st.scroll_target = next_target;
-                        if !st.scroll_anim_active {
-                            st.scroll_anim_active = true;
-                            st.scroll_last_tick = Some(Instant::now());
-                            let _ = SetTimer(hwnd, TIMER_SCROLL_ANIM, SCROLL_ANIM_TICK_MS, None);
-                        }
+                    let wheel_px = ((delta as f32 / 120.0) * 108.0 * st.scale).round() as i32;
+                    let next = (st.scroll_y - wheel_px).clamp(0, st.max_scroll);
+                    if next != st.scroll_y {
+                        st.scroll_y = next;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -963,7 +911,6 @@ unsafe extern "system" fn history_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = KillTimer(hwnd, TIMER_SCROLL_ANIM);
             HISTORY_WIN.with(|slot| {
                 slot.borrow_mut().take();
             });
