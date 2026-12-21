@@ -1,4 +1,224 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
 use rustpin_core::Rgba;
+
+/// 界面主题模式：`light` 浅色、`dark` 深色、`system` 跟随系统。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemeMode {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "dark" => Self::Dark,
+            "system" => Self::System,
+            _ => Self::Light,
+        }
+    }
+}
+
+/// 面向面板、工具栏、弹窗、通知与输入框的语义化主题色板（Light / Dark 双套）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub is_dark: bool,
+    /// 卡片、侧边栏、顶底栏、弹层主底色。
+    pub surface: Rgba,
+    /// 窗口内容画布底色。
+    pub canvas: Rgba,
+    /// 悬浮工具栏与提示气泡底色。
+    pub toolbar_bg: Rgba,
+    /// 悬停态浅底色。
+    pub hover: Rgba,
+    /// 激活/选中态柔和底色。
+    pub active: Rgba,
+    /// 卡片、分隔线、弹层外框色。
+    pub border: Rgba,
+    /// 控件（按钮/输入框/复选框）边界色。
+    pub control_border: Rgba,
+    /// 卡片内部行分隔线色。
+    pub divider: Rgba,
+    /// 主文本与主图标前景色。
+    pub text: Rgba,
+    /// 次级正文色。
+    pub text_muted: Rgba,
+    /// 辅助说明与占位文字色。
+    pub text_hint: Rgba,
+    /// 禁用态文字与图标色。
+    pub text_disabled: Rgba,
+    /// 提示气泡内快捷键胶囊底色。
+    pub key_bg: Rgba,
+    /// 工具栏抓手点阵色。
+    pub grip: Rgba,
+    /// 单行/多行输入控件底色。
+    pub input_bg: Rgba,
+    /// 只读路径预览槽底色。
+    pub well_bg: Rgba,
+    /// 聚焦输入框柔和外环光晕色。
+    pub focus_ring: Rgba,
+    /// 滚动条轨道悬停底色。
+    pub scrollbar_track: Rgba,
+    /// 滚动条滑块常态色。
+    pub scrollbar_thumb: Rgba,
+    /// 滚动条滑块悬停色。
+    pub scrollbar_thumb_hover: Rgba,
+    /// 滚动条滑块拖拽色。
+    pub scrollbar_thumb_drag: Rgba,
+    /// 成功提示胶囊底色。
+    pub success_soft: Rgba,
+    /// 成功提示文字色。
+    pub success_text: Rgba,
+    /// 警示提示胶囊底色。
+    pub danger_soft: Rgba,
+    /// 在当前底色上清晰可读的强调蓝（深色模式下适当提亮）。
+    pub accent_text: Rgba,
+    /// 阴影峰透明度（深色模式需更深以拉开层次）。
+    pub shadow_peak_percent: u8,
+}
+
+pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
+    is_dark: false,
+    surface: Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),
+    canvas: Rgba::new(0xF5, 0xF6, 0xF8, 0xFF),
+    toolbar_bg: Rgba::new(0xFF, 0xFF, 0xFF, 0xFA),
+    hover: Rgba::new(0xEE, 0xF1, 0xF6, 0xFF),
+    active: Rgba::new(0xE6, 0xF0, 0xFF, 0xFF),
+    border: Rgba::new(0xE2, 0xE6, 0xED, 0xFF),
+    control_border: Rgba::new(0xD8, 0xDE, 0xE8, 0xFF),
+    divider: Rgba::new(0xEE, 0xF0, 0xF4, 0xFF),
+    text: Rgba::new(0x1F, 0x23, 0x29, 0xFF),
+    text_muted: Rgba::new(0x52, 0x5B, 0x6A, 0xFF),
+    text_hint: Rgba::new(0x78, 0x82, 0x94, 0xFF),
+    text_disabled: Rgba::new(0xC5, 0xCB, 0xD6, 0xFF),
+    key_bg: Rgba::new(0xE2, 0xE4, 0xE9, 0xFF),
+    grip: Rgba::new(0xC2, 0xC8, 0xD4, 0xFF),
+    input_bg: Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),
+    well_bg: Rgba::new(0xF5, 0xF6, 0xF8, 0xFF),
+    focus_ring: Rgba::new(0x25, 0x89, 0xFF, 0x33),
+    scrollbar_track: Rgba::new(0xCB, 0xD5, 0xE1, 0x5C),
+    scrollbar_thumb: Rgba::new(0x94, 0xA3, 0xB8, 0x8A),
+    scrollbar_thumb_hover: Rgba::new(0x64, 0x74, 0x8B, 0xC8),
+    scrollbar_thumb_drag: Rgba::new(0x47, 0x55, 0x69, 0xE0),
+    success_soft: Rgba::new(0xE8, 0xF8, 0xEC, 0xFF),
+    success_text: Rgba::new(0x1E, 0x8E, 0x3E, 0xFF),
+    danger_soft: Rgba::new(0xFD, 0xEC, 0xEC, 0xFF),
+    accent_text: Rgba::new(0x25, 0x89, 0xFF, 0xFF),
+    shadow_peak_percent: 16,
+};
+
+pub const DARK_PALETTE: ThemePalette = ThemePalette {
+    is_dark: true,
+    surface: Rgba::new(0x22, 0x25, 0x2C, 0xFF),
+    canvas: Rgba::new(0x18, 0x1A, 0x20, 0xFF),
+    toolbar_bg: Rgba::new(0x24, 0x27, 0x2F, 0xF8),
+    hover: Rgba::new(0x2E, 0x33, 0x3D, 0xFF),
+    active: Rgba::new(0x23, 0x39, 0x5C, 0xFF),
+    border: Rgba::new(0x34, 0x39, 0x45, 0xFF),
+    control_border: Rgba::new(0x42, 0x48, 0x56, 0xFF),
+    divider: Rgba::new(0x2C, 0x31, 0x3B, 0xFF),
+    text: Rgba::new(0xED, 0xF0, 0xF5, 0xFF),
+    text_muted: Rgba::new(0xA6, 0xAF, 0xBE, 0xFF),
+    text_hint: Rgba::new(0x7E, 0x87, 0x98, 0xFF),
+    text_disabled: Rgba::new(0x56, 0x5E, 0x6D, 0xFF),
+    key_bg: Rgba::new(0x35, 0x3A, 0x46, 0xFF),
+    grip: Rgba::new(0x5A, 0x62, 0x72, 0xFF),
+    input_bg: Rgba::new(0x1B, 0x1E, 0x24, 0xFF),
+    well_bg: Rgba::new(0x1B, 0x1E, 0x24, 0xFF),
+    focus_ring: Rgba::new(0x4D, 0x9E, 0xFF, 0x48),
+    scrollbar_track: Rgba::new(0xFF, 0xFF, 0xFF, 0x14),
+    scrollbar_thumb: Rgba::new(0x9A, 0xA4, 0xB8, 0x6E),
+    scrollbar_thumb_hover: Rgba::new(0xC2, 0xCA, 0xD8, 0xA8),
+    scrollbar_thumb_drag: Rgba::new(0xE2, 0xE7, 0xF0, 0xCC),
+    success_soft: Rgba::new(0x1A, 0x36, 0x25, 0xFF),
+    success_text: Rgba::new(0x5E, 0xD2, 0x7E, 0xFF),
+    danger_soft: Rgba::new(0x3B, 0x20, 0x22, 0xFF),
+    accent_text: Rgba::new(0x66, 0xA8, 0xFF, 0xFF),
+    shadow_peak_percent: 38,
+};
+
+static ACTIVE_DARK: AtomicBool = AtomicBool::new(false);
+
+/// 读取当前全局生效的语义化主题色板（单次原子读，零锁零分配）。
+#[inline]
+pub fn palette() -> &'static ThemePalette {
+    if ACTIVE_DARK.load(Ordering::Relaxed) {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    }
+}
+
+/// 当前全局是否处于深色模式。
+#[inline]
+pub fn is_dark() -> bool {
+    ACTIVE_DARK.load(Ordering::Relaxed)
+}
+
+/// 应用配置的主题模式（支持 `light` / `dark` / `system`），返回深浅色状态是否发生变化。
+pub fn apply_theme_mode(mode_key: &str) -> bool {
+    let dark = match ThemeMode::from_key(mode_key) {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => system_prefers_dark(),
+    };
+    ACTIVE_DARK.swap(dark, Ordering::Relaxed) != dark
+}
+
+/// 从 Windows 注册表读取系统应用默认深浅色偏好（`AppsUseLightTheme == 0` 表示深色）。
+pub fn system_prefers_dark() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let mut value: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && value == 0
+}
+
+/// 三次缓出曲线（0.0..=1.0 -> 0.0..=1.0），用于 Toast 入场等轻量动画。
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let x = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - x * x * x
+}
+
+/// 五次缓出曲线（起步更快、落定更柔顺），用于切页 Crossfade 与下拉展开动画。
+#[inline]
+pub fn ease_out_quint(t: f32) -> f32 {
+    let x = 1.0 - t.clamp(0.0, 1.0);
+    let x2 = x * x;
+    1.0 - x2 * x2 * x
+}
+
+/// 计算帧率无关的指数阻尼插值系数（`dt` 自动钳制在 0..=50ms，避免切后台后跳帧）。
+#[inline]
+pub fn damp_factor(speed: f32, dt_secs: f32) -> f32 {
+    let dt = dt_secs.clamp(0.0, 0.05);
+    (1.0 - (-speed.max(0.0) * dt).exp()).clamp(0.0, 1.0)
+}
+
+/// 计算自 `start` 起的归一化动画进度（0.0..=1.0）。
+#[inline]
+pub fn anim_progress(start: Instant, duration_ms: u64) -> f32 {
+    if duration_ms == 0 {
+        return 1.0;
+    }
+    (start.elapsed().as_secs_f32() / (duration_ms as f32 / 1000.0)).clamp(0.0, 1.0)
+}
 
 /// 全局统一主题色板。按钮与边框的默认值会由设置中心配置覆盖。
 pub const ACCENT: Rgba = Rgba::new(0x25, 0x89, 0xFF, 0xFF);
@@ -20,10 +240,8 @@ pub const TOOLBAR_BG: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0xFA);
 pub const TOOLBAR_BORDER: Rgba = Rgba::new(0xE2, 0xE6, 0xED, 0xFF);
 pub const TOOLBAR_HOVER: Rgba = Rgba::new(0xEE, 0xF1, 0xF6, 0xFF);
 pub const TOOLBAR_ACTIVE: Rgba = Rgba::new(0xE6, 0xF0, 0xFF, 0xFF);
-pub const TOOLBAR_GRIP: Rgba = Rgba::new(0xC2, 0xC8, 0xD4, 0xFF);
 pub const TOOLBAR_ICON: Rgba = Rgba::new(0x1F, 0x23, 0x29, 0xFF);
 pub const TOOLBAR_ICON_DISABLED: Rgba = Rgba::new(0xC5, 0xCB, 0xD6, 0xFF);
-pub const TOOLTIP_KEY_BG: Rgba = Rgba::new(0xE2, 0xE4, 0xE9, 0xFF);
 
 pub const DANGER: Rgba = Rgba::new(0xE0, 0x3A, 0x3A, 0xFF);
 pub const DANGER_SOFT: Rgba = Rgba::new(0xFD, 0xEC, 0xEC, 0xFF);
@@ -35,7 +253,6 @@ pub const SUCCESS_SOFT: Rgba = Rgba::new(0xE8, 0xF8, 0xEC, 0xFF);
 pub const SUCCESS_TEXT: Rgba = Rgba::new(0x1E, 0x8E, 0x3E, 0xFF);
 
 pub const PANEL_CANVAS_BG: Rgba = Rgba::new(0xF5, 0xF6, 0xF8, 0xFF);
-pub const PANEL_DIVIDER: Rgba = Rgba::new(0xEE, 0xF0, 0xF4, 0xFF);
 pub const CONTROL_BORDER: Rgba = Rgba::new(0xD8, 0xDE, 0xE8, 0xFF);
 
 pub const TEXT_PRIMARY: Rgba = Rgba::new(0xF5, 0xF7, 0xFA, 0xFF);
@@ -177,6 +394,44 @@ impl PanelTheme {
             accent_hover: ACCENT_HOVER,
             border: TOOLBAR_BORDER,
             control_border: CONTROL_BORDER,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_mode_roundtrip_and_fallback() {
+        assert_eq!(ThemeMode::from_key("light"), ThemeMode::Light);
+        assert_eq!(ThemeMode::from_key("dark"), ThemeMode::Dark);
+        assert_eq!(ThemeMode::from_key("SYSTEM"), ThemeMode::System);
+        assert_eq!(ThemeMode::from_key("unknown"), ThemeMode::Light);
+    }
+
+    #[test]
+    fn ease_out_cubic_bounds_and_monotonic() {
+        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-5);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-5);
+        assert!(ease_out_cubic(0.5) > 0.5);
+        assert!(ease_out_cubic(0.25) < ease_out_cubic(0.75));
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
+        assert!(ease_out_quint(0.5) > ease_out_cubic(0.5));
+        assert!((ease_out_quint(1.0) - 1.0).abs() < 1e-5);
+        assert!(damp_factor(18.0, 0.0) == 0.0);
+        assert!(damp_factor(18.0, 0.016) > 0.2 && damp_factor(18.0, 0.016) < 0.3);
+        assert!((damp_factor(18.0, 10.0) - damp_factor(18.0, 0.05)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn palettes_have_distinct_luminance() {
+        const {
+            assert!(!LIGHT_PALETTE.is_dark);
+            assert!(DARK_PALETTE.is_dark);
+            assert!(LIGHT_PALETTE.surface.r > DARK_PALETTE.surface.r);
+            assert!(LIGHT_PALETTE.text.r < DARK_PALETTE.text.r);
         }
     }
 }

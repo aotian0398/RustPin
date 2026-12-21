@@ -16,17 +16,15 @@ use crate::floating_ui::{
 use crate::icons::{draw_eye_icon, draw_file_icon, draw_folder_icon};
 use crate::render::Surface;
 use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, DANGER, DANGER_SOFT, PANEL_CANVAS_BG, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT,
-    TEXT_HINT, TEXT_MUTED, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, WHITE,
-};
+use crate::theme::{self, PanelTheme, DANGER, WHITE};
 
 use super::{
     ControlId, DropdownId, HitItem, InputId, NoticeKind, AI_PROTOCOL_OPTIONS,
     ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS, ANNO_THICKNESS_OPTIONS,
     HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS, PIN_DBLCLK_OPTIONS,
-    PP_OCR_MODEL_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS,
-    UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS, WATERMARK_OPACITY_OPTIONS,
+    PP_OCR_MODEL_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS, THEME_MODE_OPTIONS,
+    UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS,
+    WATERMARK_OPACITY_OPTIONS,
 };
 
 /// 输入框行右侧可选附属控件（目前仅用于 API Key 明文显示/隐藏切换）。
@@ -98,7 +96,7 @@ impl PageCtx<'_, '_> {
             row_y + row_h - 1,
             self.inner_w(),
             1,
-            PANEL_DIVIDER,
+            theme::palette().divider,
         );
     }
 
@@ -112,7 +110,7 @@ impl PageCtx<'_, '_> {
             text: title.into(),
             style: TextStyle::UiTitle,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: theme::palette().text,
         });
     }
 
@@ -150,7 +148,7 @@ impl PageCtx<'_, '_> {
                 TextStyle::UiBody
             },
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: theme::palette().text,
         });
         self.hits.push(HitItem { id, rect: row_rect });
         if divider_below {
@@ -184,7 +182,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: theme::palette().text,
         });
         let is_open = self.open_dropdown.is_some_and(|(id, _)| id == dd_id);
         let is_hov = self.hovered == Some(ControlId::Dropdown(dd_id));
@@ -237,7 +235,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: theme::palette().text,
         });
         draw_modern_button(
             self.surface,
@@ -299,7 +297,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: theme::palette().text,
         });
 
         let mut bx = btns_start_x;
@@ -327,20 +325,21 @@ impl PageCtx<'_, '_> {
             bx += bw + btn_gap;
         }
 
-        // 下排：不可编辑的柔和浅灰底路径预览槽 + 左侧文件夹/文档图标
+        // 下排：不可编辑的柔和底色路径预览槽 + 左侧文件夹/文档图标
+        let pal = theme::palette();
         let well_y = header_y + header_h + mid_gap;
         let well_rc = PhysicalRect::new(ix, well_y, iw as u32, well_h as u32);
         self.surface
-            .fill_rounded_rect(well_rc, self.pt.ctrl_radius, PANEL_CANVAS_BG);
+            .fill_rounded_rect(well_rc, self.pt.ctrl_radius, pal.well_bg);
         self.surface
             .stroke_rounded_rect(well_rc, self.pt.ctrl_radius, 1.0, self.pt.border);
 
         let trimmed = value.trim();
         let is_empty = trimmed.is_empty();
         let icon_color = if is_empty {
-            TOOLBAR_ICON_DISABLED
+            pal.text_disabled
         } else {
-            TEXT_HINT
+            pal.text_hint
         };
         let icon_cx = ix as f32 + 18.0 * s;
         let icon_cy = well_y as f32 + well_h as f32 * 0.5;
@@ -366,7 +365,11 @@ impl PageCtx<'_, '_> {
                 TextStyle::UiRegular
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_empty { TEXT_HINT } else { TEXT_MUTED },
+            color: if is_empty {
+                pal.text_hint
+            } else {
+                pal.text_muted
+            },
         });
 
         if divider_below {
@@ -395,6 +398,7 @@ impl PageCtx<'_, '_> {
             InputAccessory::EyeToggle { .. } => (self.pt.dropdown_h, (8.0 * s).round() as i32),
         };
         let inp_w = (self.inner_w() - lbl_w - acc_w - gap).max(140);
+        let pal = theme::palette();
         self.texts.push(TextRun {
             x: ix,
             y: row_y,
@@ -403,7 +407,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: pal.text,
         });
         let inp_rc = PhysicalRect::new(
             ix + lbl_w,
@@ -431,7 +435,7 @@ impl PageCtx<'_, '_> {
         );
         if value.is_empty() && !is_foc {
             if let Some(last) = self.texts.last_mut() {
-                last.color = TEXT_HINT;
+                last.color = pal.text_hint;
             }
         }
         self.hits.push(HitItem {
@@ -449,7 +453,7 @@ impl PageCtx<'_, '_> {
                     self.pt.dropdown_h as u32,
                 );
                 let is_hov = self.hovered == Some(id);
-                let bg = if is_hov { TOOLBAR_HOVER } else { WHITE };
+                let bg = if is_hov { pal.hover } else { pal.input_bg };
                 let border = if is_hov || visible {
                     self.pt.accent
                 } else {
@@ -467,7 +471,7 @@ impl PageCtx<'_, '_> {
                     if visible || is_hov {
                         self.pt.accent
                     } else {
-                        TOOLBAR_ICON
+                        pal.text
                     },
                 );
                 self.hits.push(HitItem { id, rect: erc });
@@ -496,23 +500,21 @@ pub(super) struct OverlaySnapshot<'a> {
     pub scrollbar_thumb: Option<PhysicalRect>,
     pub dragging_sb: bool,
     pub open_dropdown: Option<(DropdownId, PhysicalRect)>,
+    pub dropdown_progress: f32,
     pub hovered: Option<ControlId>,
     pub config: &'a AppConfig,
 }
 
-/// 第二阶段顶层合成：依次绘制吸顶标题栏、现代半透明滚动条与悬浮下拉菜单。
+/// 第二阶段顶层合成：依次绘制吸顶标题栏、现代半透明滚动条与带展开动画的悬浮下拉菜单。
 pub(super) fn draw_overlay_layer(
     snap: &OverlaySnapshot<'_>,
     overlay_surface: &mut Surface<'_>,
     overlay_texts: &mut Vec<TextRun>,
     overlay_hits: &mut Vec<HitItem>,
 ) {
+    let pal = theme::palette();
     let s = snap.scale;
-    let pt = PanelTheme {
-        accent: snap.config.theme_accent_rgba(),
-        border: snap.config.theme_border_color_rgba(),
-        ..PanelTheme::for_scale(s)
-    };
+    let pt = crate::floating_ui::panel_theme_for_config(s, snap.config);
 
     // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
     overlay_surface.fill_rect(
@@ -520,7 +522,7 @@ pub(super) fn draw_overlay_layer(
         0,
         (snap.width - snap.side_w - 1).max(0),
         snap.header_h,
-        PANEL_CANVAS_BG,
+        pal.canvas,
     );
     if snap.scroll_y > 0 {
         overlay_surface.fill_rect(
@@ -528,7 +530,7 @@ pub(super) fn draw_overlay_layer(
             snap.header_h - 1,
             (snap.width - snap.side_w - 1).max(0),
             1,
-            snap.config.theme_border_color_rgba(),
+            pt.border,
         );
     }
     let title_h = (34.0 * s).round() as i32;
@@ -541,7 +543,7 @@ pub(super) fn draw_overlay_layer(
         text: snap.tab_label.into(),
         style: TextStyle::UiTitle,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: pal.text,
     });
     if let Some((kind, notice)) = snap.saved_notice.as_ref() {
         let nw = (268.0 * s).round().min(snap.content_w as f32 * 0.56) as i32;
@@ -553,8 +555,8 @@ pub(super) fn draw_overlay_layer(
             nh as u32,
         );
         let (bg, fg, prefix) = match kind {
-            NoticeKind::Success => (SUCCESS_SOFT, SUCCESS_TEXT, "✓"),
-            NoticeKind::Warning => (DANGER_SOFT, DANGER, "!"),
+            NoticeKind::Success => (pal.success_soft, pal.success_text, "✓"),
+            NoticeKind::Warning => (pal.danger_soft, DANGER, "!"),
         };
         overlay_surface.fill_rounded_rect(nr, nh as f32 * 0.5, bg);
         overlay_texts.push(TextRun {
@@ -569,34 +571,37 @@ pub(super) fn draw_overlay_layer(
         });
     }
 
-    // 2. 右侧现代半透明滚动条
+    // 2. 右侧现代半透明滚动条（悬停或拖拽时柔和加宽并显示轨道）
     if let (Some(track), Some(thumb)) = (snap.scrollbar_track, snap.scrollbar_thumb) {
         let active_sb = snap.dragging_sb
             || matches!(
                 snap.hovered,
                 Some(ControlId::ScrollbarThumb | ControlId::ScrollbarTrack)
             );
+        let vis_w = if active_sb {
+            (thumb.width as i32 + (2.0 * s).round().max(1.0) as i32) as u32
+        } else {
+            thumb.width
+        };
+        let vis_x = thumb.right() - vis_w as i32;
         if active_sb {
-            let tr_vis = PhysicalRect::new(thumb.x, track.y, thumb.width, track.height);
-            overlay_surface.fill_rounded_rect(
-                tr_vis,
-                thumb.width as f32 * 0.5,
-                Rgba::new(0xCB, 0xD5, 0xE1, 0x60),
-            );
+            let tr_vis = PhysicalRect::new(vis_x, track.y, vis_w, track.height);
+            overlay_surface.fill_rounded_rect(tr_vis, vis_w as f32 * 0.5, pal.scrollbar_track);
         }
         let thumb_col = if snap.dragging_sb {
-            Rgba::new(0x47, 0x55, 0x69, 0xDC)
+            pal.scrollbar_thumb_drag
         } else if active_sb {
-            Rgba::new(0x64, 0x74, 0x8B, 0xC8)
+            pal.scrollbar_thumb_hover
         } else {
-            Rgba::new(0x94, 0xA3, 0xB8, 0x92)
+            pal.scrollbar_thumb
         };
-        overlay_surface.fill_rounded_rect(thumb, thumb.width as f32 * 0.5, thumb_col);
+        let vis_thumb = PhysicalRect::new(vis_x, thumb.y, vis_w, thumb.height);
+        overlay_surface.fill_rounded_rect(vis_thumb, vis_w as f32 * 0.5, thumb_col);
         overlay_hits.push(HitItem {
             id: ControlId::ScrollbarTrack,
             rect: track,
         });
-        let hit_thumb = PhysicalRect::new(thumb.x - 4, thumb.y, thumb.width + 8, thumb.height);
+        let hit_thumb = PhysicalRect::new(vis_x - 4, thumb.y, vis_w + 8, thumb.height);
         overlay_hits.push(HitItem {
             id: ControlId::ScrollbarThumb,
             rect: hit_thumb,
@@ -609,6 +614,13 @@ pub(super) fn draw_overlay_layer(
     };
     let cfg = snap.config;
     let (labels, selected_idx): (Vec<&str>, usize) = match dd_id {
+        DropdownId::ThemeMode => (
+            THEME_MODE_OPTIONS.iter().map(|(_, l)| *l).collect(),
+            THEME_MODE_OPTIONS
+                .iter()
+                .position(|(k, _)| *k == cfg.theme_mode)
+                .unwrap_or(2),
+        ),
         DropdownId::HistoryLimit => (
             HISTORY_LIMIT_OPTIONS.iter().map(|(_, l)| *l).collect(),
             HISTORY_LIMIT_OPTIONS
@@ -725,30 +737,57 @@ pub(super) fn draw_overlay_layer(
     let pad = (6.0 * s).round() as i32;
     let row_h = (34.0 * s).round() as i32;
     let pop_h = pad * 2 + row_h * labels.len() as i32;
-    let pop_y = if anchor.bottom() + 4 + pop_h <= snap.height - 8 {
+    let open_below = anchor.bottom() + 4 + pop_h <= snap.height - 8;
+    let target_y = if open_below {
         anchor.bottom() + 4
     } else {
         (anchor.y - 4 - pop_h).max(snap.header_h + 4)
     };
-    let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
+    let t = theme::ease_out_quint(snap.dropdown_progress);
+    let slide = ((1.0 - t) * 8.0 * s).round() as i32;
+    let pop_y = if open_below {
+        target_y - slide
+    } else {
+        target_y + slide
+    };
+    let anim_h = (pop_h as f32 * (0.76 + 0.24 * t)).round().max(row_h as f32) as i32;
+    let draw_y = if open_below {
+        pop_y
+    } else {
+        pop_y + (pop_h - anim_h)
+    };
+    let pop_rect = PhysicalRect::new(anchor.x, draw_y, anchor.width, anim_h as u32);
+    let card_alpha = (t * 255.0).round().clamp(140.0, 255.0) as u8;
+    let card_bg = Rgba {
+        a: card_alpha,
+        ..pal.surface
+    };
+    let card_border = Rgba {
+        a: card_alpha,
+        ..pt.border
+    };
     overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
-    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, WHITE);
-    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, pt.border);
+    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, card_bg);
+    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, card_border);
 
     for (i, label) in labels.iter().enumerate() {
         let opt_rect = PhysicalRect::new(
             pop_rect.x + pad,
-            pop_rect.y + pad + i as i32 * row_h,
+            target_y + pad + i as i32 * row_h - if open_below { slide } else { -slide },
             (pop_rect.width as i32 - pad * 2).max(20) as u32,
             row_h as u32,
         );
+        // 动画展开期间跳过尚未落入菜单框内的选项文本，避免溢出穿模。
+        if opt_rect.y < pop_rect.y || opt_rect.bottom() > pop_rect.bottom() + 1 {
+            continue;
+        }
         let id = ControlId::DropdownOption(dd_id, i);
         let is_sel = i == selected_idx;
         let is_hov = snap.hovered == Some(id);
         if is_sel {
             overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, snap.config.theme_accent_rgba());
         } else if is_hov {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, TOOLBAR_HOVER);
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, pal.hover);
         }
         overlay_texts.push(TextRun {
             x: opt_rect.x + (10.0 * s).round() as i32,
@@ -762,7 +801,7 @@ pub(super) fn draw_overlay_layer(
                 TextStyle::UiBody
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_sel { WHITE } else { TOOLBAR_ICON },
+            color: if is_sel { WHITE } else { pal.text },
         });
         overlay_hits.push(HitItem { id, rect: opt_rect });
     }

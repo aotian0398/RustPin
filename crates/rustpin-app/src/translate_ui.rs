@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
@@ -10,9 +11,9 @@ use rustpin_platform::{write_text_to_clipboard, PlatformError};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject, InvalidateRect, SetBkColor,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, WHITE_BRUSH,
+    FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,23 +31,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
-    draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
-    ButtonVariant, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, apply_window_theme, blit_surface_with_texts,
+    draw_modern_button, draw_panel_card, mouse_point, rgba_to_colorref, track_mouse_leave,
+    window_scale_factor, ButtonStyle, ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, ACCENT, DANGER, PANEL_CANVAS_BG, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT,
-    TOOLBAR_BORDER, TOOLBAR_ICON, WHITE,
-};
+use crate::theme::{self, PanelTheme, ACCENT, DANGER};
 
 const WM_OCR_DONE: u32 = WM_USER + 41;
 const WM_TRANS_READY: u32 = WM_USER + 42;
 const TIMER_OCR_LOADING: usize = 0x4201;
+const EM_SETMARGINS: u32 = 0x00D3;
+const EC_LEFTMARGIN: usize = 0x0001;
+const EC_RIGHTMARGIN: usize = 0x0002;
 
 static REGISTER_CLASS: Once = Once::new();
 static ACTIVE_TRANSLATE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static OPEN_TRANSLATE_HWNDS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 当主题模式或系统深浅色切换时，同步刷新所有已打开的文字识别/翻译窗口。
+pub fn refresh_theme_if_open() {
+    let hwnds: Vec<isize> = OPEN_TRANSLATE_HWNDS.with(|list| list.borrow().clone());
+    for raw in hwnds {
+        let hwnd = HWND(raw as *mut _);
+        apply_window_theme(hwnd);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+    }
+}
 
 /// 返回当前处于打开状态的文字识别/翻译窗口数量。
 pub fn active_count() -> usize {
@@ -91,6 +108,8 @@ struct TranslateWinState {
     height: i32,
     fonts: FontSet,
     edit_font: HFONT,
+    edit_bg_brush: HBRUSH,
+    edit_bg_dark: bool,
     source_edit: HWND,
     trans_edit: HWND,
     bgra: Vec<u8>,
@@ -335,6 +354,7 @@ pub fn spawn_translate_window(
         )?
     };
     apply_window_app_icon(hwnd);
+    apply_window_theme(hwnd);
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -400,8 +420,25 @@ pub fn spawn_translate_window(
         )?;
         SendMessageW(e1, WM_SETFONT, WPARAM(edit_font.0 as usize), LPARAM(1));
         SendMessageW(e2, WM_SETFONT, WPARAM(edit_font.0 as usize), LPARAM(1));
+        let margin_px = (6.0 * scale).round().max(4.0) as usize;
+        let margin_lp = LPARAM(((margin_px << 16) | margin_px) as isize);
+        SendMessageW(
+            e1,
+            EM_SETMARGINS,
+            WPARAM(EC_LEFTMARGIN | EC_RIGHTMARGIN),
+            margin_lp,
+        );
+        SendMessageW(
+            e2,
+            EM_SETMARGINS,
+            WPARAM(EC_LEFTMARGIN | EC_RIGHTMARGIN),
+            margin_lp,
+        );
         (e1, e2)
     };
+    let edit_bg_dark = theme::is_dark();
+    let edit_bg_brush =
+        unsafe { CreateSolidBrush(COLORREF(rgba_to_colorref(theme::palette().surface))) };
 
     let frame_for_ocr = frame.clone();
     let ocr_config_for_thread = ocr_config.clone();
@@ -411,6 +448,8 @@ pub fn spawn_translate_window(
         height: ch,
         fonts: FontSet::new(scale),
         edit_font,
+        edit_bg_brush,
+        edit_bg_dark,
         source_edit,
         trans_edit,
         bgra: vec![0u8; (cw as usize) * (ch as usize) * 4],
@@ -444,6 +483,7 @@ pub fn spawn_translate_window(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         ACTIVE_TRANSLATE_COUNT.fetch_add(1, Ordering::Relaxed);
+        OPEN_TRANSLATE_HWNDS.with(|list| list.borrow_mut().push(hwnd.0 as isize));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetTimer(hwnd, TIMER_OCR_LOADING, 120, None);
         let _ = InvalidateRect(hwnd, None, false);
@@ -621,6 +661,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
         st.bgra.resize(need, 0);
     }
 
+    let pal = theme::palette();
     let pt = PanelTheme::for_scale(st.scale);
     let s = pt.scale;
     let footer_h = (64.0 * s).round() as i32;
@@ -645,7 +686,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
     // 1. 铺底画布与左侧原图
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.fill_rect(0, 0, w, h, PANEL_CANVAS_BG);
+        surface.fill_rect(0, 0, w, h, pal.canvas);
         surface.draw_soft_shadow(st.img_rect, 6.0 * s, (3.0 * s).round() as i32);
     }
     blit_scaled_frame(&mut st.bgra, w as usize, h as usize, &st.frame, st.img_rect);
@@ -657,7 +698,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
     let has_sel = st.has_selection();
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.stroke_rounded_rect(img_rect, 2.0, 1.0, TOOLBAR_BORDER);
+        surface.stroke_rounded_rect(img_rect, 2.0, 1.0, pal.border);
 
         if st.show_translation_overlay && !st.full_translated.is_empty() {
             let has_line_boxes = st
@@ -673,8 +714,15 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                         (cr.width + 6).max(40),
                         (cr.height + 4).max((22.0 * s).round() as u32),
                     );
-                    surface.fill_rounded_rect(box_rc, 4.0 * s, Rgba::new(0xFF, 0xFF, 0xFF, 0xEE));
-                    surface.stroke_rounded_rect(box_rc, 4.0 * s, 1.0, TOOLBAR_BORDER);
+                    surface.fill_rounded_rect(
+                        box_rc,
+                        4.0 * s,
+                        Rgba {
+                            a: 0xEE,
+                            ..pal.surface
+                        },
+                    );
+                    surface.stroke_rounded_rect(box_rc, 4.0 * s, 1.0, pal.border);
                     texts.push(TextRun {
                         x: box_rc.x + 4,
                         y: box_rc.y,
@@ -683,7 +731,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                         text: trans.clone(),
                         style: TextStyle::UiSemibold,
                         align: TextAlign::LeftEllipsis,
-                        color: TOOLBAR_ICON,
+                        color: pal.text,
                     });
                 }
             }
@@ -729,9 +777,9 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
             }
         }
 
-        // 右侧「原文 / 译文对照栏」白色圆角卡片外框（译文默认不显示）
+        // 右侧「原文 / 译文对照栏」自适应圆角卡片外框（译文默认不显示）
         if let Some((pane_x, card1, card2_opt)) = compare_layout {
-            surface.fill_rect(pane_x, 0, 1, h - footer_h, TOOLBAR_BORDER);
+            surface.fill_rect(pane_x, 0, 1, h - footer_h, pal.border);
             let hdr_h = (34.0 * s).round() as i32;
             let mini_w = (54.0 * s).round() as i32;
             let mini_h = (24.0 * s).round() as i32;
@@ -757,7 +805,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                     card.y + hdr_h,
                     (card.width as i32 - (20.0 * s).round() as i32).max(20),
                     1,
-                    TOOLBAR_BORDER,
+                    pal.divider,
                 );
                 texts.push(TextRun {
                     x: card.x + (12.0 * s).round() as i32,
@@ -767,7 +815,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                     text: title.into(),
                     style: TextStyle::UiBodySemibold,
                     align: TextAlign::Left,
-                    color: TOOLBAR_ICON,
+                    color: pal.text,
                 });
                 let brc = PhysicalRect::new(
                     card.right() - (10.0 * s).round() as i32 - mini_w,
@@ -794,10 +842,10 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
             }
         }
 
-        // 底部统一白底操作栏
+        // 底部统一操作栏
         let fy = h - footer_h;
-        surface.fill_rect(0, fy, w, footer_h, WHITE);
-        surface.fill_rect(0, fy, w, 1, TOOLBAR_BORDER);
+        surface.fill_rect(0, fy, w, footer_h, pal.surface);
+        surface.fill_rect(0, fy, w, 1, pal.border);
 
         let b_gap = (8.0 * s).round() as i32;
         let by = fy + (footer_h - pt.btn_h) / 2;
@@ -915,7 +963,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
             let tw = (156.0 * s).round() as i32;
             let th = (28.0 * s).round() as i32;
             let tr = PhysicalRect::new(pad, fy + (footer_h - th) / 2, tw as u32, th as u32);
-            surface.fill_rounded_rect(tr, th as f32 * 0.5, SUCCESS_SOFT);
+            surface.fill_rounded_rect(tr, th as f32 * 0.5, pal.success_soft);
             texts.push(TextRun {
                 x: tr.x,
                 y: tr.y,
@@ -924,7 +972,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                 text: format!("✓ {toast}"),
                 style: TextStyle::UiCaption,
                 align: TextAlign::Center,
-                color: SUCCESS_TEXT,
+                color: pal.success_text,
             });
         } else {
             let (status, color) = if st.ocr_loading {
@@ -933,7 +981,7 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                         "正在识别图中文字{}",
                         "·".repeat((st.loading_frame % 4 + 1) as usize)
                     ),
-                    TEXT_HINT,
+                    pal.text_hint,
                 )
             } else if st.trans_loading {
                 (
@@ -941,19 +989,19 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
                         "正在翻译{}",
                         "·".repeat((st.loading_frame % 4 + 1) as usize)
                     ),
-                    TEXT_HINT,
+                    pal.text_hint,
                 )
             } else if let Some(err) = &st.ocr_error {
                 (format!("识别失败：{err}"), DANGER)
             } else if st.lines.is_empty() {
-                ("未在截图中识别到文字".to_string(), TEXT_HINT)
+                ("未在截图中识别到文字".to_string(), pal.text_hint)
             } else {
                 (
                     format!(
                         "已识别 {} 行 · 左侧原图拖拽划选或右侧直接复制",
                         st.lines.len()
                     ),
-                    TEXT_HINT,
+                    pal.text_hint,
                 )
             };
             texts.push(TextRun {
@@ -983,11 +1031,24 @@ unsafe extern "system" fn translate_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_CTLCOLORSTATIC => {
-            // 让只读 EDIT 控件呈现纯白底色，无缝融入白色圆角对照卡片
+            // 让只读 EDIT 控件底色与文字颜色无缝融入深/浅色圆角对照卡片
             let hdc = HDC(wparam.0 as *mut _);
-            SetBkColor(hdc, COLORREF(0x00FF_FFFF));
-            SetTextColor(hdc, COLORREF(0x0029_231F));
-            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+            let pal = theme::palette();
+            SetBkColor(hdc, COLORREF(rgba_to_colorref(pal.surface)));
+            SetTextColor(hdc, COLORREF(rgba_to_colorref(pal.text)));
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.edit_bg_dark != pal.is_dark || st.edit_bg_brush.0.is_null() {
+                    if !st.edit_bg_brush.0.is_null() {
+                        let _ = DeleteObject(st.edit_bg_brush);
+                    }
+                    st.edit_bg_brush = CreateSolidBrush(COLORREF(rgba_to_colorref(pal.surface)));
+                    st.edit_bg_dark = pal.is_dark;
+                }
+                LRESULT(st.edit_bg_brush.0 as isize)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         WM_GETMINMAXINFO => {
             if !ptr.is_null() {
@@ -1325,7 +1386,12 @@ unsafe extern "system" fn translate_wnd_proc(
             if !ptr.is_null() {
                 let st = Box::from_raw(ptr);
                 let _ = DeleteObject(st.edit_font);
+                if !st.edit_bg_brush.0.is_null() {
+                    let _ = DeleteObject(st.edit_bg_brush);
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let raw = hwnd.0 as isize;
+                OPEN_TRANSLATE_HWNDS.with(|list| list.borrow_mut().retain(|&h| h != raw));
                 ACTIVE_TRANSLATE_COUNT.fetch_sub(1, Ordering::Relaxed);
                 crate::memory::reclaim_after_transient_close();
             }

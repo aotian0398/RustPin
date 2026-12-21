@@ -17,12 +17,13 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, P
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, KillTimer,
-    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
-    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, LWA_ALPHA, SM_CXSCREEN,
-    SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 use crate::floating_ui::{
@@ -34,12 +35,14 @@ use crate::render::Surface;
 use crate::session::ToolbarAction;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ACCENT, CONTROL_BORDER, FEEDBACK_BG, SUCCESS_GREEN, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT,
-    TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
+    self, ACCENT, CONTROL_BORDER, FEEDBACK_BG, SUCCESS_GREEN, SUCCESS_SOFT, SUCCESS_TEXT,
+    TOOLBAR_ICON,
 };
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingToastWindow");
 const TIMER_DISMISS: usize = 1;
+const TIMER_TOAST_ANIM: usize = 2;
+const TOAST_ANIM_MS: u64 = 165;
 const DISMISS_MS: u32 = 4500;
 static REGISTER_TOAST: Once = Once::new();
 
@@ -58,6 +61,8 @@ impl ToastAction {
 
 struct ToastState {
     hwnd: HWND,
+    base_x: i32,
+    base_y: i32,
     width: i32,
     height: i32,
     scale: f32,
@@ -69,6 +74,7 @@ struct ToastState {
     hovered: bool,
     close_hovered: bool,
     tracking: bool,
+    enter_start: Option<Instant>,
 }
 
 /// 计算通知卡片右上角关闭按钮区域（位于标题行右侧、副标题行上方，互不遮挡）。
@@ -88,6 +94,7 @@ pub fn close_toast() {
     if let Some(st) = old {
         unsafe {
             let _ = KillTimer(st.hwnd, TIMER_DISMISS);
+            let _ = KillTimer(st.hwnd, TIMER_TOAST_ANIM);
             let _ = DestroyWindow(st.hwnd);
         }
     }
@@ -158,14 +165,15 @@ fn show_toast_positioned(
         (work.right - width - margin, work.bottom - height - margin)
     };
 
+    let slide_px = (12.0 * scale).round() as i32;
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             TOAST_CLASS,
             w!("RustPin 通知"),
             WS_POPUP,
             x,
-            y,
+            y + slide_px,
             width,
             height,
             None,
@@ -182,6 +190,8 @@ fn show_toast_positioned(
 
     let state = ToastState {
         hwnd,
+        base_x: x,
+        base_y: y,
         width,
         height,
         scale,
@@ -193,12 +203,15 @@ fn show_toast_positioned(
         hovered: false,
         close_hovered: false,
         tracking: false,
+        enter_start: Some(Instant::now()),
     };
     ACTIVE_TOAST.with(|slot| *slot.borrow_mut() = Some(state));
 
     unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 20, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
+        SetTimer(hwnd, TIMER_TOAST_ANIM, 16, None);
         SetTimer(hwnd, TIMER_DISMISS, dismiss_ms, None);
     }
 }
@@ -233,6 +246,7 @@ fn reveal_in_explorer(path: &Path) {
 }
 
 fn render_toast(st: &mut ToastState, hdc: HDC) {
+    let pal = theme::palette();
     let w = st.width;
     let h = st.height;
     let s = st.scale;
@@ -240,17 +254,13 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let full = PhysicalRect::new(0, 0, w as u32, h as u32);
     let clickable = st.action.is_clickable();
     let action_hovered = st.hovered && !st.close_hovered && clickable;
-    let border_color = if action_hovered {
-        ACCENT
-    } else {
-        TOOLBAR_BORDER
-    };
+    let border_color = if action_hovered { ACCENT } else { pal.border };
     let close_rect = close_button_rect(w, s);
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.fill_rect(0, 0, w, h, WHITE);
-        surface.fill_rounded_rect(full, radius, TOOLBAR_BG);
+        surface.fill_rect(0, 0, w, h, pal.surface);
+        surface.fill_rounded_rect(full, radius, pal.surface);
         surface.stroke_rounded_rect(full, radius, (1.2 * s).max(1.0), border_color);
 
         let badge_d = 32.0 * s;
@@ -258,19 +268,28 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
         let by = h as f32 * 0.5;
         match st.action {
             ToastAction::PostMessage { .. } => {
-                // 新版本提醒：浅蓝底圆 + 向上升级箭头 + 右上小红点
-                surface.fill_circle(
-                    bx,
-                    by,
-                    badge_d * 0.5,
-                    rustpin_core::Rgba::new(0xE8, 0xF3, 0xFF, 0xFF),
-                );
+                // 新版本提醒：强调色柔底圆 + 向上升级箭头 + 右上小红点
+                surface.fill_circle(bx, by, badge_d * 0.5, pal.active);
                 let aw = 1.8 * s;
                 let top_y = by - 6.0 * s;
                 let bot_y = by + 6.0 * s;
-                surface.draw_line_aa(bx, bot_y, bx, top_y, aw, ACCENT);
-                surface.draw_line_aa(bx, top_y, bx - 4.8 * s, top_y + 4.8 * s, aw, ACCENT);
-                surface.draw_line_aa(bx, top_y, bx + 4.8 * s, top_y + 4.8 * s, aw, ACCENT);
+                surface.draw_line_aa(bx, bot_y, bx, top_y, aw, pal.accent_text);
+                surface.draw_line_aa(
+                    bx,
+                    top_y,
+                    bx - 4.8 * s,
+                    top_y + 4.8 * s,
+                    aw,
+                    pal.accent_text,
+                );
+                surface.draw_line_aa(
+                    bx,
+                    top_y,
+                    bx + 4.8 * s,
+                    top_y + 4.8 * s,
+                    aw,
+                    pal.accent_text,
+                );
                 surface.fill_circle(
                     bx + badge_d * 0.34,
                     by - badge_d * 0.34,
@@ -279,20 +298,20 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
                 );
             }
             _ => {
-                surface.fill_circle(bx, by, badge_d * 0.5, SUCCESS_SOFT);
+                surface.fill_circle(bx, by, badge_d * 0.5, pal.success_soft);
                 draw_checkmark_icon(&mut surface, bx, by, 14.0 * s, SUCCESS_GREEN);
             }
         }
 
         if st.close_hovered {
-            surface.fill_rounded_rect(close_rect, 6.0 * s, TOOLBAR_HOVER);
+            surface.fill_rounded_rect(close_rect, 6.0 * s, pal.hover);
         }
         let close_cx = close_rect.x as f32 + close_rect.width as f32 * 0.5;
         let close_cy = close_rect.y as f32 + close_rect.height as f32 * 0.5;
         let close_fg = if st.close_hovered {
-            TOOLBAR_ICON
+            pal.text
         } else {
-            TEXT_HINT
+            pal.text_hint
         };
         draw_toolbar_icon_sized(
             &mut surface,
@@ -317,7 +336,11 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let sub_y = (35.0 * s).round() as i32;
     let sub_h = (20.0 * s).round() as i32;
 
-    let sub_color = if action_hovered { ACCENT } else { TEXT_MUTED };
+    let sub_color = if action_hovered {
+        pal.accent_text
+    } else {
+        pal.text_muted
+    };
 
     let mut texts = vec![TextRun {
         x: text_x,
@@ -327,7 +350,7 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
         text: st.title.clone(),
         style: TextStyle::UiBodySemibold,
         align: TextAlign::LeftEllipsis,
-        color: TOOLBAR_ICON,
+        color: pal.text,
     }];
     if has_subtitle {
         texts.push(TextRun {
@@ -444,6 +467,35 @@ unsafe extern "system" fn toast_wnd_proc(
         }
         WM_RBUTTONUP => {
             close_toast();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TOAST_ANIM => {
+            ACTIVE_TOAST.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    if let Some(start) = st.enter_start {
+                        let p = theme::anim_progress(start, TOAST_ANIM_MS);
+                        let e = theme::ease_out_cubic(p);
+                        let alpha = (20.0 + 235.0 * e).round().clamp(0.0, 255.0) as u8;
+                        let offset_y = ((1.0 - e) * 12.0 * st.scale).round() as i32;
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            st.base_x,
+                            st.base_y + offset_y,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                        );
+                        if p >= 1.0 {
+                            st.enter_start = None;
+                            let _ = KillTimer(hwnd, TIMER_TOAST_ANIM);
+                        }
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_TOAST_ANIM);
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_DISMISS => {

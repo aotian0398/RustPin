@@ -21,10 +21,7 @@ use crate::floating_ui::{
 };
 use crate::icons::{draw_app_icon, draw_github_icon};
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    DANGER, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_HOVER, TOOLBAR_ICON,
-    TOOLTIP_KEY_BG, WHITE,
-};
+use crate::theme::{self, DANGER};
 use crate::updater::CURRENT_VERSION;
 
 use super::controls::{draw_mini_checkerboard, InputAccessory, PageCtx, PathAction, PathKind};
@@ -33,7 +30,7 @@ use super::{
     AI_PROTOCOL_OPTIONS, ANNO_CORNER_RADIUS_OPTIONS, ANNO_TEXT_SIZE_OPTIONS,
     ANNO_THICKNESS_OPTIONS, HISTORY_LIMIT_OPTIONS, OCR_OPTIONS, PIN_CARD_STYLE_OPTIONS,
     PIN_DBLCLK_OPTIONS, PP_OCR_MODEL_OPTIONS, SAVE_NAME_FORMAT_OPTIONS, SNAP_MODE_OPTIONS,
-    UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS,
+    THEME_MODE_OPTIONS, UPDATE_INTERVAL_OPTIONS, UPDATE_SOURCE_OPTIONS, WATERMARK_ANGLE_OPTIONS,
     WATERMARK_OPACITY_OPTIONS,
 };
 
@@ -77,13 +74,21 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> 
     let cfg = view.config;
     let path_h = ctx.path_row_height();
 
-    let card_h = pt.card_pad_y * 2 + pt.row_h * 3 + path_h;
+    let card_h = pt.card_pad_y * 2 + pt.row_h * 4 + path_h;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_h as u32),
         pt,
     );
     let mut ry = cy + pt.card_pad_y;
+
+    let theme_label = THEME_MODE_OPTIONS
+        .iter()
+        .find(|(k, _)| *k == cfg.theme_mode)
+        .map(|(_, l)| *l)
+        .unwrap_or("跟随系统");
+    ctx.dropdown_row(ry, "界面主题", theme_label, DropdownId::ThemeMode, true);
+    ry += pt.row_h;
 
     ctx.checkbox_row(
         ry,
@@ -270,7 +275,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         text: "自定义快捷色板".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: theme::palette().text,
     });
     let sw_sz = (24.0 * s).round() as i32;
     let sw_gap = (8.0 * s).round() as i32;
@@ -511,7 +516,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         text: "文件名前缀".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: theme::palette().text,
     });
     let prefix_w = (180.0 * s).round() as i32;
     let prefix_rect = PhysicalRect::new(
@@ -546,7 +551,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         text: format!("示例：{sample_name}"),
         style: TextStyle::UiCaption,
         align: TextAlign::LeftEllipsis,
-        color: TEXT_HINT,
+        color: theme::palette().text_hint,
     });
     cy + card1_h
 }
@@ -662,15 +667,15 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
         text: "当前引擎状态".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: theme::palette().text,
     });
     ctx.surface.fill_rounded_rect(
         pill_rc,
         pill_h as f32 * 0.5,
         if engine_ready {
-            SUCCESS_SOFT
+            theme::palette().success_soft
         } else {
-            TOOLBAR_HOVER
+            theme::palette().hover
         },
     );
     ctx.texts.push(TextRun {
@@ -682,9 +687,9 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
         style: TextStyle::UiCaption,
         align: TextAlign::Center,
         color: if engine_ready {
-            SUCCESS_TEXT
+            theme::palette().success_text
         } else {
-            TEXT_HINT
+            theme::palette().text_hint
         },
     });
     cy += card1_h;
@@ -790,7 +795,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 text: "ModelScope 优先 · PP-OCRv6 · 可检查模型更新".into(),
                 style: TextStyle::UiCaption,
                 align: TextAlign::Left,
-                color: TEXT_HINT,
+                color: theme::palette().text_hint,
             });
 
             let models_actions = ocr_path_actions(
@@ -818,7 +823,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 }),
                 style: TextStyle::UiCaption,
                 align: TextAlign::Left,
-                color: TEXT_HINT,
+                color: theme::palette().text_hint,
             });
             cy + c2_h
         }
@@ -916,7 +921,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 text: "连接测试".into(),
                 style: TextStyle::UiBody,
                 align: TextAlign::Left,
-                color: TOOLBAR_ICON,
+                color: theme::palette().text,
             });
             if view.ai_testing {
                 let status_x = ix + lbl_w + (8.0 * s).round() as i32;
@@ -928,7 +933,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                     text: "正在发送握手测试...".into(),
                     style: TextStyle::UiCaption,
                     align: TextAlign::LeftEllipsis,
-                    color: TEXT_HINT,
+                    color: theme::palette().text_hint,
                 });
             } else if let Some((ok, msg)) = view.ai_test_status {
                 let status_x = ix + lbl_w + (8.0 * s).round() as i32;
@@ -940,7 +945,11 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                     text: msg.clone(),
                     style: TextStyle::UiCaption,
                     align: TextAlign::LeftEllipsis,
-                    color: if *ok { SUCCESS_TEXT } else { DANGER },
+                    color: if *ok {
+                        theme::palette().success_text
+                    } else {
+                        DANGER
+                    },
                 });
             }
             draw_modern_button(
@@ -982,7 +991,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         text: "全局快捷键（点击按键框录制，支持 ~ / F1~F24 / PrintScreen / 小键盘，或搭配 Ctrl / Alt / Shift 组合）".into(),
         style: TextStyle::UiBodySemibold,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: theme::palette().text,
     });
     cy += (34.0 * s).round() as i32;
 
@@ -1150,7 +1159,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
                     text: label.clone(),
                     style: TextStyle::UiBody,
                     align: TextAlign::Left,
-                    color: TOOLBAR_ICON,
+                    color: theme::palette().text,
                 });
 
                 let is_recording = view.recording_hotkey == Some(*target);
@@ -1211,7 +1220,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
                     ),
                     style: TextStyle::UiCaption,
                     align: TextAlign::Left,
-                    color: TEXT_HINT,
+                    color: theme::palette().text_hint,
                 });
                 let is_recording = view.recording_hotkey == Some(HotkeyTarget::NewCaptureExtra);
                 let add_label = if is_recording {
@@ -1264,7 +1273,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         text: "截图蒙层、矢量标注与贴图内置快捷键".into(),
         style: TextStyle::UiBodySemibold,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: theme::palette().text,
     });
     cy += (34.0 * s).round() as i32;
 
@@ -1320,7 +1329,8 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     let pill_h = (28.0 * s).round() as i32;
     for (idx, &(k, d)) in items.iter().enumerate() {
         let pill = PhysicalRect::new(ix, ry + (row_h - pill_h) / 2, key_w as u32, pill_h as u32);
-        ctx.surface.fill_rounded_rect(pill, 6.0 * s, TOOLTIP_KEY_BG);
+        ctx.surface
+            .fill_rounded_rect(pill, 6.0 * s, theme::palette().key_bg);
         ctx.texts.push(TextRun {
             x: pill.x,
             y: pill.y,
@@ -1329,7 +1339,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             text: k.into(),
             style: TextStyle::UiSemibold,
             align: TextAlign::Center,
-            color: TOOLBAR_ICON,
+            color: theme::palette().text,
         });
         ctx.texts.push(TextRun {
             x: pill.right() + (16.0 * s).round() as i32,
@@ -1339,11 +1349,16 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             text: d.into(),
             style: TextStyle::UiBody,
             align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
+            color: theme::palette().text,
         });
         if idx + 1 < items.len() {
-            ctx.surface
-                .fill_rect(ix, ry + row_h - 1, ctx.inner_w(), 1, PANEL_DIVIDER);
+            ctx.surface.fill_rect(
+                ix,
+                ry + row_h - 1,
+                ctx.inner_w(),
+                1,
+                theme::palette().divider,
+            );
         }
         ry += row_h;
     }
@@ -1438,7 +1453,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         text: "RustPin".into(),
         style: TextStyle::UiTitle,
         align: TextAlign::Center,
-        color: TOOLBAR_ICON,
+        color: theme::palette().text,
     });
     let badge_y = cy + (180.0 * s).round() as i32;
     let badge_h = (28.0 * s).round() as i32;
@@ -1459,7 +1474,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         badge_h as u32,
     );
     ctx.surface
-        .fill_rounded_rect(ver_rc, badge_h as f32 * 0.5, WHITE);
+        .fill_rounded_rect(ver_rc, badge_h as f32 * 0.5, theme::palette().surface);
     ctx.surface
         .stroke_rounded_rect(ver_rc, badge_h as f32 * 0.5, 1.0, pt.border);
     ctx.texts.push(TextRun {
@@ -1470,10 +1485,10 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         text: ver,
         style: TextStyle::MonoSemibold,
         align: TextAlign::Center,
-        color: TOOLBAR_ICON,
+        color: theme::palette().text,
     });
     ctx.surface
-        .fill_rounded_rect(beta_rc, badge_h as f32 * 0.5, SUCCESS_SOFT);
+        .fill_rounded_rect(beta_rc, badge_h as f32 * 0.5, theme::palette().success_soft);
     ctx.texts.push(TextRun {
         x: beta_rc.x,
         y: beta_rc.y,
@@ -1482,7 +1497,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         text: "Win64 · 单文件".into(),
         style: TextStyle::UiCaption,
         align: TextAlign::Center,
-        color: SUCCESS_TEXT,
+        color: theme::palette().success_text,
     });
     ctx.texts.push(TextRun {
         x: card_x + (24.0 * s).round() as i32,
@@ -1492,7 +1507,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         text: "轻巧、顺手，专注每一次屏幕表达".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Center,
-        color: TEXT_HINT,
+        color: theme::palette().text_hint,
     });
     if let Some(latest) = view.update_available {
         ctx.texts.push(TextRun {
@@ -1503,7 +1518,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
             text: format!("新版本 {latest} 已可用"),
             style: TextStyle::UiCaption,
             align: TextAlign::Center,
-            color: SUCCESS_TEXT,
+            color: theme::palette().success_text,
         });
     }
 
@@ -1594,7 +1609,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
                 if ctx.hovered == Some(id) {
                     pt.accent
                 } else {
-                    TOOLBAR_ICON
+                    theme::palette().text
                 },
             );
         }
@@ -1613,15 +1628,22 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     let footer_x = card_x + (24.0 * s).round() as i32;
     let footer_w = inner_w;
     ctx.surface
-        .fill_rect(footer_x, footer_y, footer_w, 1, PANEL_DIVIDER);
+        .fill_rect(footer_x, footer_y, footer_w, 1, theme::palette().divider);
     let status = if let Some((ok, msg, _)) = view.update_status {
-        (msg.clone(), if *ok { SUCCESS_TEXT } else { DANGER })
+        (
+            msg.clone(),
+            if *ok {
+                theme::palette().success_text
+            } else {
+                DANGER
+            },
+        )
     } else if view.update_installing {
-        ("正在下载并校验更新".into(), TEXT_HINT)
+        ("正在下载并校验更新".into(), theme::palette().text_hint)
     } else if view.update_checking {
-        ("正在检查更新".into(), TEXT_HINT)
+        ("正在检查更新".into(), theme::palette().text_hint)
     } else {
-        ("尚未检查更新".into(), TEXT_HINT)
+        ("尚未检查更新".into(), theme::palette().text_hint)
     };
     ctx.texts.push(TextRun {
         x: footer_x,
@@ -1716,7 +1738,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
             ctx.surface.fill_rounded_rect(
                 PhysicalRect::new(footer_x, bar_y, bar_w as u32, bar_h),
                 bar_h as f32 / 2.0,
-                PANEL_DIVIDER,
+                theme::palette().divider,
             );
             if let Some(total) = progress.total {
                 let filled = (bar_w as u64 * progress.received.min(total) / total.max(1)) as u32;
@@ -1773,7 +1795,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
             text: label.into(),
             style: TextStyle::UiCaption,
             align: TextAlign::Left,
-            color: TEXT_HINT,
+            color: theme::palette().text_hint,
         });
         ctx.hits.push(HitItem {
             id,

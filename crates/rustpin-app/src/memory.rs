@@ -31,6 +31,7 @@ pub fn reclaim_with_overlay_state(has_active_overlay: bool) {
     let _ = rustpin_ocr::mmmojo_ocr::shutdown_idle_session(OCR_IDLE_TTL);
     if is_fully_idle(has_active_overlay) {
         crate::text::release_dwrite_cache();
+        crate::floating_ui::release_blit_cache();
     }
     rustpin_platform::trim_working_set();
 }
@@ -40,6 +41,7 @@ pub fn periodic_idle_maintenance(has_active_overlay: bool) {
     let ocr_closed = rustpin_ocr::mmmojo_ocr::shutdown_idle_session(OCR_IDLE_TTL);
     if is_fully_idle(has_active_overlay) {
         crate::text::release_dwrite_cache();
+        crate::floating_ui::release_blit_cache();
         rustpin_platform::trim_working_set();
     } else if ocr_closed {
         rustpin_platform::trim_working_set();

@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
 
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_ocr::{detect_local_ocr_paths, AiVisionOcrEngine};
@@ -25,9 +26,9 @@ use tracing::{error, info};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject, InvalidateRect, SetBkColor,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, WHITE_BRUSH,
+    FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::ImmGetVirtualKey;
@@ -51,14 +52,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::canvas::COLOR_PALETTE;
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig, DataDirSwitchOutcome};
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_overlay, draw_modern_button,
-    mouse_point, panel_theme_for_config, track_mouse_leave, window_scale_factor, ButtonStyle,
-    ButtonVariant, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, apply_window_theme, blit_surface_with_pipeline,
+    draw_modern_button, mouse_point, panel_theme_for_config, rgba_to_colorref, track_mouse_leave,
+    window_scale_factor, ButtonStyle, ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::icons::{draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{PANEL_CANVAS_BG, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE};
+use crate::theme::{self, WHITE};
 use crate::updater::{
     cached_available_update, check_latest_release, download_and_install,
     set_cached_available_update, sync_cached_from_check_result, DownloadProgress, ReleaseCheck,
@@ -73,13 +74,28 @@ const WM_AI_TEST_DONE: u32 = WM_USER + 61;
 /// 设置页内检查更新导致新版本状态变化时，通知主控制器刷新托盘提示。
 pub const WM_UPDATE_STATE_CHANGED: u32 = WM_USER + 142;
 const TIMER_UPDATE: usize = 103;
+const TIMER_ANIM: usize = 104;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const EM_SETMARGINS: u32 = 0x00D3;
+const EC_LEFTMARGIN: usize = 0x0001;
+const EC_RIGHTMARGIN: usize = 0x0002;
+const TAB_ANIM_MS: u64 = 210;
+const DROPDOWN_ANIM_MS: u64 = 155;
+const ANIM_TICK_MS: u32 = 10;
+const TAB_PILL_DAMP_SPEED: f32 = 22.0;
+const SCROLL_DAMP_SPEED: f32 = 17.5;
 const TIMER_NOTICE_HIDE: usize = 101;
 const TIMER_RESET_CONFIRM: usize = 102;
 const NOTICE_DURATION_MS: u32 = 3500;
 const RESET_CONFIRM_DURATION_MS: u32 = 3500;
 const UPDATE_BADGE_RED: Rgba = Rgba::new(0xEF, 0x44, 0x44, 0xFF);
+
+pub(super) const THEME_MODE_OPTIONS: [(&str, &str); 3] = [
+    ("system", "跟随系统（推荐）"),
+    ("light", "浅色"),
+    ("dark", "深色"),
+];
 
 pub(super) const UPDATE_INTERVAL_OPTIONS: [(&str, &str); 3] =
     [("daily", "每天"), ("weekly", "每周"), ("manual", "仅手动")];
@@ -227,6 +243,7 @@ impl SettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropdownId {
+    ThemeMode,
     UpdateInterval,
     UpdateSource,
     HistoryLimit,
@@ -379,6 +396,8 @@ struct SettingsState {
     hwnd: HWND,
     inline_edit: HWND,
     inline_edit_font: HFONT,
+    edit_bg_brush: HBRUSH,
+    edit_bg_dark: bool,
     syncing_edit: bool,
     scale: f32,
     width: i32,
@@ -389,13 +408,29 @@ struct SettingsState {
     active_hotkeys: ActiveHotkeys,
     recording_hotkey: Option<HotkeyTarget>,
     tab: SettingsTab,
+    /// 连续浮点指示胶囊位置（阻尼追随目标分页，连点 A→B→C 绝不回跳）。
+    tab_indicator_pos: f32,
+    tab_anim_start: Option<Instant>,
+    /// 切页前右侧内容区像素快照（含 DirectWrite 文本），用于 Crossfade 淡出过渡。
+    tab_prev_snapshot: Vec<u8>,
+    tab_prev_size: (i32, i32),
+    /// 上一次已完成渲染的右侧内容区像素快照（随时可供下次切页零开销捕获）。
+    last_content_snapshot: Vec<u8>,
+    last_content_size: (i32, i32),
     scroll_y: i32,
+    /// 连续浮点滚动位置与目标位置（帧率无关指数阻尼逼近，兼容触控板细粒度滚动）。
+    scroll_pos: f32,
+    scroll_target: f32,
+    scroll_anim_active: bool,
     max_scroll: i32,
     scrollbar_track: Option<PhysicalRect>,
     scrollbar_thumb: Option<PhysicalRect>,
     dragging_scrollbar: Option<(i32, i32)>,
     hovered: Option<ControlId>,
     open_dropdown: Option<(DropdownId, PhysicalRect)>,
+    dropdown_anim_start: Option<Instant>,
+    anim_last_tick: Option<Instant>,
+    anim_timer_active: bool,
     focused_input: Option<InputId>,
     tracking: bool,
     confirm_reset: bool,
@@ -424,6 +459,137 @@ thread_local! {
 /// 绑定主控制器窗口句柄，用于更新状态变更后同步刷新托盘提示。
 pub fn set_controller_hwnd(hwnd: HWND) {
     CONTROLLER_HWND.with(|slot| *slot.borrow_mut() = hwnd);
+}
+
+/// 当主题模式或系统深浅色变化时，若设置窗口已打开则同步标题栏、输入框画刷与界面重绘。
+pub fn refresh_theme_if_open() {
+    let hwnd_opt = SETTINGS_WIN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let st = guard.as_mut()?;
+        sync_edit_brush(st);
+        Some(st.hwnd)
+    });
+    if let Some(hwnd) = hwnd_opt {
+        apply_window_theme(hwnd);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+fn tab_index(tab: SettingsTab) -> usize {
+    SettingsTab::ALL.iter().position(|&t| t == tab).unwrap_or(0)
+}
+
+fn sync_edit_brush(st: &mut SettingsState) {
+    let dark = theme::is_dark();
+    if st.edit_bg_dark == dark && !st.edit_bg_brush.0.is_null() {
+        return;
+    }
+    unsafe {
+        if !st.edit_bg_brush.0.is_null() {
+            let _ = DeleteObject(st.edit_bg_brush);
+        }
+        st.edit_bg_brush = CreateSolidBrush(COLORREF(rgba_to_colorref(theme::palette().input_bg)));
+        st.edit_bg_dark = dark;
+        let _ = InvalidateRect(st.inline_edit, None, true);
+    }
+}
+
+fn ensure_anim_timer(st: &mut SettingsState) {
+    if !st.anim_timer_active {
+        st.anim_last_tick = Some(Instant::now());
+        unsafe {
+            if SetTimer(st.hwnd, TIMER_ANIM, ANIM_TICK_MS, None) != 0 {
+                st.anim_timer_active = true;
+            }
+        }
+    }
+}
+
+fn has_active_animation(st: &SettingsState) -> bool {
+    let pill_dist = (tab_index(st.tab) as f32 - st.tab_indicator_pos).abs();
+    st.tab_anim_start.is_some()
+        || pill_dist > 0.004
+        || st.scroll_anim_active
+        || (st.open_dropdown.is_some() && st.dropdown_anim_start.is_some())
+}
+
+/// 在右侧内容视口上将上一页快照与当前帧做快速整数 Crossfade 混合（带轻微上浮视差）。
+fn blend_content_crossfade(
+    frame_bgra: &mut [u8],
+    frame_size: (usize, usize),
+    vp_origin: (usize, usize),
+    prev_snapshot: &[u8],
+    prev_size: (i32, i32),
+    progress: f32,
+    scale: f32,
+) {
+    let (frame_w, frame_h) = frame_size;
+    let (vp_x, vp_y) = vp_origin;
+    let (pw, ph) = (prev_size.0.max(0) as usize, prev_size.1.max(0) as usize);
+    if pw == 0 || ph == 0 || prev_snapshot.len() < pw * ph * 4 {
+        return;
+    }
+    let vp_w = frame_w.saturating_sub(vp_x).min(pw);
+    let vp_h = frame_h.saturating_sub(vp_y).min(ph);
+    if vp_w == 0 || vp_h == 0 {
+        return;
+    }
+    let eased = theme::ease_out_quint(progress);
+    // 旧页透明度随曲线平方快速衰减，避免两页文字长时间重叠发灰。
+    let old_w = (((1.0 - eased) * (1.0 - eased)) * 256.0)
+        .round()
+        .clamp(0.0, 256.0) as u32;
+    if old_w == 0 {
+        return;
+    }
+    let new_w = 256 - old_w;
+    let drift_y = (eased * 8.0 * scale).round() as usize;
+
+    for row in 0..vp_h {
+        let src_row = row + drift_y;
+        if src_row >= ph {
+            break;
+        }
+        let dst_off = ((vp_y + row) * frame_w + vp_x) * 4;
+        let src_off = (src_row * pw) * 4;
+        let byte_w = vp_w * 4;
+        let dst_slice = &mut frame_bgra[dst_off..dst_off + byte_w];
+        let src_slice = &prev_snapshot[src_off..src_off + byte_w];
+        for (d, &s) in dst_slice.iter_mut().zip(src_slice.iter()) {
+            *d = ((*d as u32 * new_w + s as u32 * old_w) >> 8) as u8;
+        }
+    }
+}
+
+/// 将当前帧右侧内容视口拷贝至缓存（供下一次切页 Crossfade 复用，包含 DirectWrite 文字）。
+fn capture_content_snapshot(
+    frame_bgra: &[u8],
+    frame_w: usize,
+    frame_h: usize,
+    vp_x: usize,
+    vp_y: usize,
+    out_buf: &mut Vec<u8>,
+    out_size: &mut (i32, i32),
+) {
+    let vp_w = frame_w.saturating_sub(vp_x);
+    let vp_h = frame_h.saturating_sub(vp_y);
+    if vp_w == 0 || vp_h == 0 {
+        *out_size = (0, 0);
+        return;
+    }
+    let need = vp_w * vp_h * 4;
+    if out_buf.len() != need {
+        out_buf.resize(need, 0);
+    }
+    let byte_w = vp_w * 4;
+    for row in 0..vp_h {
+        let src_off = ((vp_y + row) * frame_w + vp_x) * 4;
+        let dst_off = row * byte_w;
+        out_buf[dst_off..dst_off + byte_w].copy_from_slice(&frame_bgra[src_off..src_off + byte_w]);
+    }
+    *out_size = (vp_w as i32, vp_h as i32);
 }
 
 fn notify_controller_update_state() {
@@ -626,6 +792,7 @@ fn open_settings_window_inner(
         )?
     };
     apply_window_app_icon(hwnd);
+    apply_window_theme(hwnd);
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -676,16 +843,28 @@ fn open_settings_window_inner(
             WPARAM(inline_edit_font.0 as usize),
             LPARAM(1),
         );
+        let pad_px = (4.0 * scale).round().max(2.0) as usize;
+        SendMessageW(
+            ed,
+            EM_SETMARGINS,
+            WPARAM(EC_LEFTMARGIN | EC_RIGHTMARGIN),
+            LPARAM(((pad_px << 16) | pad_px) as isize),
+        );
         let orig_proc = SetWindowLongPtrW(ed, GWLP_WNDPROC, inline_edit_proc as *const () as isize);
         SetWindowLongPtrW(ed, GWLP_USERDATA, orig_proc);
         ed
     };
+    let edit_bg_dark = theme::is_dark();
+    let edit_bg_brush =
+        unsafe { CreateSolidBrush(COLORREF(rgba_to_colorref(theme::palette().input_bg))) };
 
     SETTINGS_WIN.with(|slot| {
         *slot.borrow_mut() = Some(SettingsState {
             hwnd,
             inline_edit,
             inline_edit_font,
+            edit_bg_brush,
+            edit_bg_dark,
             syncing_edit: false,
             scale,
             width: cw,
@@ -696,13 +875,25 @@ fn open_settings_window_inner(
             active_hotkeys,
             recording_hotkey: None,
             tab: initial_tab.unwrap_or(SettingsTab::System),
+            tab_indicator_pos: tab_index(initial_tab.unwrap_or(SettingsTab::System)) as f32,
+            tab_anim_start: None,
+            tab_prev_snapshot: Vec::new(),
+            tab_prev_size: (0, 0),
+            last_content_snapshot: Vec::new(),
+            last_content_size: (0, 0),
             scroll_y: 0,
+            scroll_pos: 0.0,
+            scroll_target: 0.0,
+            scroll_anim_active: false,
             max_scroll: 0,
             scrollbar_track: None,
             scrollbar_thumb: None,
             dragging_scrollbar: None,
             hovered: None,
             open_dropdown: None,
+            dropdown_anim_start: None,
+            anim_last_tick: None,
+            anim_timer_active: false,
             focused_input: None,
             tracking: false,
             confirm_reset: false,
@@ -971,6 +1162,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         st.bgra.resize(need_bytes, 0);
     }
 
+    let pal = theme::palette();
     let pt = panel_theme_for_config(st.scale, &st.config);
     let s = pt.scale;
     let side_w = pt.sidebar_w;
@@ -979,6 +1171,17 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     let content_x = side_w + pt.content_pad;
     let content_w = (w - side_w - pt.content_pad * 2 - scrollbar_reserve).max(320);
 
+    let tab_progress = st
+        .tab_anim_start
+        .map(|start| theme::anim_progress(start, TAB_ANIM_MS))
+        .unwrap_or(1.0);
+    let tab_eased = theme::ease_out_quint(tab_progress);
+    let tab_slide_y = ((1.0 - tab_eased) * 14.0 * s).round() as i32;
+    let dropdown_progress = st
+        .dropdown_anim_start
+        .map(|start| theme::anim_progress(start, DROPDOWN_ANIM_MS))
+        .unwrap_or(1.0);
+
     st.hits.clear();
     let mut texts = Vec::with_capacity(56);
 
@@ -986,28 +1189,33 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
         // 1. 左右两栏底色与分隔线
-        surface.fill_rect(0, 0, side_w, h, WHITE);
-        surface.fill_rect(side_w, 0, w - side_w, h, PANEL_CANVAS_BG);
+        surface.fill_rect(0, 0, side_w, h, pal.surface);
+        surface.fill_rect(side_w, 0, w - side_w, h, pal.canvas);
         surface.fill_rect(side_w, 0, 1, h, pt.border);
 
-        // 2. 左侧导航菜单项
+        // 2. 左侧导航菜单项（选中胶囊随切换平滑纵向滑动）
         let nav_pad = (12.0 * s).round() as i32;
         let nav_h = (42.0 * s).round() as i32;
         let nav_gap = (6.0 * s).round() as i32;
+        let nav_step = nav_h + nav_gap;
         let nav_w = (side_w - nav_pad * 2).max(60);
-        let mut ny = (16.0 * s).round() as i32;
+        let nav_start_y = (16.0 * s).round() as i32;
+
+        let indicator_y = nav_start_y + (st.tab_indicator_pos * nav_step as f32).round() as i32;
+        let indicator_rc = PhysicalRect::new(nav_pad, indicator_y, nav_w as u32, nav_h as u32);
+        surface.fill_rounded_rect(indicator_rc, 8.0 * s, pt.accent);
+
+        let mut ny = nav_start_y;
         let has_update_badge = st.config.auto_check_update
             && (st.update_available.is_some() || cached_available_update().is_some());
         for tab in SettingsTab::ALL {
             let rect = PhysicalRect::new(nav_pad, ny, nav_w as u32, nav_h as u32);
             let active = st.tab == tab;
             let hovered = st.hovered == Some(ControlId::Tab(tab));
-            if active {
-                surface.fill_rounded_rect(rect, 8.0 * s, pt.accent);
-            } else if hovered {
-                surface.fill_rounded_rect(rect, 8.0 * s, TOOLBAR_HOVER);
+            if !active && hovered {
+                surface.fill_rounded_rect(rect, 8.0 * s, pal.hover);
             }
-            let fg = if active { WHITE } else { TOOLBAR_ICON };
+            let fg = if active { WHITE } else { pal.text };
             draw_tab_icon(
                 &mut surface,
                 tab,
@@ -1043,7 +1251,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
                 id: ControlId::Tab(tab),
                 rect,
             });
-            ny += nav_h + nav_gap;
+            ny += nav_step;
         }
 
         // 左下角珊瑚红「恢复所有默认设置」按钮（支持二次点击防误触确认）
@@ -1076,8 +1284,8 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             rect: reset_rect,
         });
 
-        // 3. 右侧可滚动内容区（按分页分发渲染）
-        let start_y = header_h + (10.0 * s).round() as i32 - st.scroll_y;
+        // 3. 右侧可滚动内容区（按分页分发渲染，切页时附带轻微上滑过渡）
+        let start_y = header_h + (10.0 * s).round() as i32 - st.scroll_y + tab_slide_y;
         let content_hit_start = st.hits.len();
         let tab = st.tab;
         let view = TabView {
@@ -1109,9 +1317,14 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             render_active_tab(tab, &mut ctx, &view, start_y)
         };
 
-        let total_content_h = cy + st.scroll_y + (28.0 * s).round() as i32;
+        let total_content_h = cy - tab_slide_y + st.scroll_y + (28.0 * s).round() as i32;
         st.max_scroll = (total_content_h - h).max(0);
-        if st.scroll_y > st.max_scroll {
+        let max_f = st.max_scroll as f32;
+        if st.scroll_target > max_f {
+            st.scroll_target = max_f;
+        }
+        if st.scroll_pos > max_f {
+            st.scroll_pos = max_f;
             st.scroll_y = st.max_scroll;
         }
 
@@ -1144,7 +1357,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
                 .round()
                 .clamp(32.0 * s, sb_h as f32) as i32;
             let travel = (sb_h - thumb_h).max(1);
-            let frac = (st.scroll_y as f32 / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
+            let frac = (st.scroll_pos / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
             let thumb_y = sb_y + (frac * travel as f32).round() as i32;
             st.scrollbar_track = Some(PhysicalRect::new(
                 sb_x - 3,
@@ -1181,22 +1394,53 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         scrollbar_thumb: st.scrollbar_thumb,
         dragging_sb: st.dragging_scrollbar.is_some(),
         open_dropdown: st.open_dropdown,
+        dropdown_progress,
         hovered: st.hovered,
         config: &st.config,
     };
     let mut overlay_hits: Vec<HitItem> = Vec::new();
 
-    blit_surface_with_overlay(
+    let vp_x = (side_w + 1).max(0) as usize;
+    let vp_y = header_h.max(0) as usize;
+    let is_crossfading = st.tab_anim_start.is_some() && !st.tab_prev_snapshot.is_empty();
+    let prev_snap = is_crossfading.then_some(st.tab_prev_snapshot.as_slice());
+    let prev_size = st.tab_prev_size;
+    let last_buf = &mut st.last_content_snapshot;
+    let last_size = &mut st.last_content_size;
+
+    blit_surface_with_pipeline(
         hdc,
         w,
         h,
         &st.bgra,
         &st.fonts,
         &texts,
+        |dst| {
+            if let Some(prev) = prev_snap {
+                blend_content_crossfade(
+                    dst,
+                    (w as usize, h as usize),
+                    (vp_x, vp_y),
+                    prev,
+                    prev_size,
+                    tab_progress,
+                    s,
+                );
+            } else {
+                capture_content_snapshot(
+                    dst, w as usize, h as usize, vp_x, vp_y, last_buf, last_size,
+                );
+            }
+        },
         |overlay_surface, overlay_texts| {
             draw_overlay_layer(&snap, overlay_surface, overlay_texts, &mut overlay_hits);
         },
     );
+
+    if is_crossfading && tab_progress >= 1.0 {
+        st.tab_prev_snapshot.clear();
+        st.tab_prev_size = (0, 0);
+    }
 
     st.hits.extend(overlay_hits);
 }
@@ -1218,9 +1462,20 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
-            SetBkColor(hdc, COLORREF(0x00FF_FFFF));
-            SetTextColor(hdc, COLORREF(0x0029_231F));
-            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+            let pal = theme::palette();
+            SetBkColor(hdc, COLORREF(rgba_to_colorref(pal.input_bg)));
+            SetTextColor(hdc, COLORREF(rgba_to_colorref(pal.text)));
+            let brush = SETTINGS_WIN.with(|slot| {
+                slot.borrow_mut().as_mut().map(|st| {
+                    sync_edit_brush(st);
+                    st.edit_bg_brush.0 as isize
+                })
+            });
+            if let Some(h) = brush {
+                LRESULT(h)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -1271,6 +1526,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         st.width = nw;
                         st.height = nh;
                         st.open_dropdown = None;
+                        st.dropdown_anim_start = None;
+                        st.tab_prev_snapshot.clear();
+                        st.tab_prev_size = (0, 0);
+                        st.last_content_size = (0, 0);
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
                             hide_edit = Some(st.inline_edit);
@@ -1313,6 +1572,9 @@ unsafe extern "system" fn settings_wnd_proc(
                             let next = (start_scroll + delta_scroll).clamp(0, st.max_scroll);
                             if next != st.scroll_y {
                                 st.scroll_y = next;
+                                st.scroll_pos = next as f32;
+                                st.scroll_target = next as f32;
+                                st.scroll_anim_active = false;
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
@@ -1349,7 +1611,66 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    if timer_id == TIMER_NOTICE_HIDE {
+                    if timer_id == TIMER_ANIM {
+                        let now = Instant::now();
+                        let dt = st
+                            .anim_last_tick
+                            .replace(now)
+                            .map(|prev| now.duration_since(prev).as_secs_f32())
+                            .unwrap_or(0.016);
+                        let mut dirty = false;
+
+                        let pill_target = tab_index(st.tab) as f32;
+                        let pill_diff = pill_target - st.tab_indicator_pos;
+                        if pill_diff.abs() > 0.004 {
+                            st.tab_indicator_pos +=
+                                pill_diff * theme::damp_factor(TAB_PILL_DAMP_SPEED, dt);
+                            if (pill_target - st.tab_indicator_pos).abs() <= 0.004 {
+                                st.tab_indicator_pos = pill_target;
+                            }
+                            dirty = true;
+                        } else if st.tab_indicator_pos != pill_target {
+                            st.tab_indicator_pos = pill_target;
+                        }
+
+                        if let Some(start) = st.tab_anim_start {
+                            dirty = true;
+                            if theme::anim_progress(start, TAB_ANIM_MS) >= 1.0 {
+                                st.tab_anim_start = None;
+                                st.tab_prev_snapshot.clear();
+                                st.tab_prev_size = (0, 0);
+                            }
+                        }
+                        if let Some(start) = st.dropdown_anim_start {
+                            dirty = true;
+                            if theme::anim_progress(start, DROPDOWN_ANIM_MS) >= 1.0 {
+                                st.dropdown_anim_start = None;
+                            }
+                        }
+                        if st.scroll_anim_active {
+                            let max_f = st.max_scroll as f32;
+                            st.scroll_target = st.scroll_target.clamp(0.0, max_f);
+                            let diff = st.scroll_target - st.scroll_pos;
+                            if diff.abs() <= 0.35 {
+                                st.scroll_pos = st.scroll_target;
+                                st.scroll_y = st.scroll_pos.round() as i32;
+                                st.scroll_anim_active = false;
+                            } else {
+                                st.scroll_pos += diff * theme::damp_factor(SCROLL_DAMP_SPEED, dt);
+                                st.scroll_pos = st.scroll_pos.clamp(0.0, max_f);
+                                st.scroll_y = st.scroll_pos.round() as i32;
+                            }
+                            dirty = true;
+                        }
+                        if !has_active_animation(st) {
+                            let _ = KillTimer(hwnd, TIMER_ANIM);
+                            st.anim_timer_active = false;
+                            st.anim_last_tick = None;
+                        }
+                        if dirty {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if timer_id == TIMER_NOTICE_HIDE {
                         let _ = KillTimer(hwnd, TIMER_NOTICE_HIDE);
                         if st.recording_hotkey.is_none() && st.saved_notice.take().is_some() {
                             let _ = InvalidateRect(hwnd, None, false);
@@ -1429,15 +1750,22 @@ unsafe extern "system" fn settings_wnd_proc(
                 if let Some(st) = slot.borrow_mut().as_mut() {
                     if st.open_dropdown.is_some() {
                         st.open_dropdown = None;
+                        st.dropdown_anim_start = None;
                     }
-                    let step = (44.0 * st.scale).round() as i32;
-                    let next = (st.scroll_y - delta.signum() * step).clamp(0, st.max_scroll);
-                    if next != st.scroll_y {
+                    // 按精确 delta/120 累积目标位置，兼顾传统鼠标滚轮与触控板细粒度平滑滚动。
+                    let wheel_px = (delta as f32 / 120.0) * 96.0 * st.scale;
+                    let max_f = st.max_scroll as f32;
+                    let next_target = (st.scroll_target - wheel_px).clamp(0.0, max_f);
+                    if (next_target - st.scroll_pos).abs() > 0.35
+                        || (next_target - st.scroll_target).abs() > 0.01
+                    {
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
                             hide_edit = Some(st.inline_edit);
                         }
-                        st.scroll_y = next;
+                        st.scroll_target = next_target;
+                        st.scroll_anim_active = true;
+                        ensure_anim_timer(st);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -1486,26 +1814,44 @@ unsafe extern "system" fn settings_wnd_proc(
                                     (pt.y - track.y - thumb.height as i32 / 2).clamp(0, travel);
                                 st.scroll_y = ((rel as f32 / travel as f32) * st.max_scroll as f32)
                                     .round() as i32;
+                                st.scroll_pos = st.scroll_y as f32;
+                                st.scroll_target = st.scroll_y as f32;
+                                st.scroll_anim_active = false;
                                 st.dragging_scrollbar = Some((pt.y, st.scroll_y));
                                 start_sb_capture = true;
                             }
                         }
                         Some((ControlId::DropdownOption(dd_id, idx), _)) => {
                             st.open_dropdown = None;
+                            st.dropdown_anim_start = None;
                             apply_dropdown_choice(st, dd_id, idx);
                         }
                         Some((ControlId::Dropdown(dd_id), rect)) => {
                             if st.open_dropdown.is_some_and(|(cur, _)| cur == dd_id) {
                                 st.open_dropdown = None;
+                                st.dropdown_anim_start = None;
                             } else {
                                 st.open_dropdown = Some((dd_id, rect));
+                                st.dropdown_anim_start = Some(Instant::now());
+                                ensure_anim_timer(st);
                             }
                         }
                         Some((ControlId::Tab(tab), _)) => {
                             st.open_dropdown = None;
+                            st.dropdown_anim_start = None;
                             if st.tab != tab {
+                                // 复用上一帧已完成渲染的右侧快照，零额外绘制即可实现平滑 Crossfade。
+                                if st.last_content_size.0 > 0 && st.last_content_size.1 > 0 {
+                                    st.tab_prev_snapshot.clone_from(&st.last_content_snapshot);
+                                    st.tab_prev_size = st.last_content_size;
+                                }
+                                st.tab_anim_start = Some(Instant::now());
                                 st.tab = tab;
                                 st.scroll_y = 0;
+                                st.scroll_pos = 0.0;
+                                st.scroll_target = 0.0;
+                                st.scroll_anim_active = false;
+                                ensure_anim_timer(st);
                             }
                         }
                         Some((ControlId::CheckAutoStart, _)) => {
@@ -1831,6 +2177,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         None => {
                             st.open_dropdown = None;
+                            st.dropdown_anim_start = None;
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -1922,12 +2269,19 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_UPDATE);
+            let _ = KillTimer(hwnd, TIMER_ANIM);
             let _ = KillTimer(hwnd, TIMER_NOTICE_HIDE);
             let _ = KillTimer(hwnd, TIMER_RESET_CONFIRM);
-            let font =
-                SETTINGS_WIN.with(|slot| slot.borrow_mut().take().map(|st| st.inline_edit_font));
-            if let Some(f) = font {
+            let resources = SETTINGS_WIN.with(|slot| {
+                slot.borrow_mut()
+                    .take()
+                    .map(|st| (st.inline_edit_font, st.edit_bg_brush))
+            });
+            if let Some((f, br)) = resources {
                 let _ = DeleteObject(f);
+                if !br.0.is_null() {
+                    let _ = DeleteObject(br);
+                }
             }
             crate::memory::reclaim_after_transient_close();
             LRESULT(0)
@@ -1989,6 +2343,7 @@ fn handle_settings_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) 
             } else if vk == VK_ESCAPE.0 {
                 handled = true;
                 st.open_dropdown = None;
+                st.dropdown_anim_start = None;
                 clear_reset_confirm(st);
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
@@ -2142,6 +2497,15 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
 
 fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) {
     match dd_id {
+        DropdownId::ThemeMode => {
+            if let Some(&(k, _)) = THEME_MODE_OPTIONS.get(idx) {
+                st.config.theme_mode = k.to_string();
+                theme::apply_theme_mode(k);
+                sync_edit_brush(st);
+                apply_window_theme(st.hwnd);
+                persist_config(st, "界面主题已切换", false);
+            }
+        }
         DropdownId::HistoryLimit => {
             if let Some(&(v, _)) = HISTORY_LIMIT_OPTIONS.get(idx) {
                 st.config.history_limit = v;

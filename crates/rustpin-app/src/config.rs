@@ -126,6 +126,8 @@ pub struct AppConfig {
     pub auto_start: bool,
     /// 是否在启动进入系统托盘后显示提示通知。
     pub notify_on_startup: bool,
+    /// 界面主题模式：`light` / `dark` / `system`。
+    pub theme_mode: String,
     /// 设置中心主按钮色，支持 #RRGGBB 或 #RRGGBBAA。
     pub theme_button_color: String,
     /// 主按钮悬停色。
@@ -202,6 +204,7 @@ impl Default for AppConfig {
             ai_ocr_api_key: String::new(),
             auto_start: false,
             notify_on_startup: true,
+            theme_mode: "system".into(),
             theme_button_color: "#2589FF".into(),
             theme_button_hover_color: "#1976EB".into(),
             theme_border_color: "#E2E6ED".into(),
@@ -569,6 +572,10 @@ impl AppConfig {
         out.push_str(&format!("auto_start = {}\n", self.auto_start));
         out.push_str(&format!("notify_on_startup = {}\n", self.notify_on_startup));
         out.push_str(&format!(
+            "theme_mode = \"{}\"\n",
+            escape_toml(&self.theme_mode)
+        ));
+        out.push_str(&format!(
             "theme_button_color = \"{}\"\n",
             escape_toml(&self.theme_button_color)
         ));
@@ -862,6 +869,12 @@ impl AppConfig {
                     let s = unescape_toml(val);
                     if matches!(s.as_str(), "openai" | "ollama" | "anthropic") {
                         cfg.ai_ocr_protocol = s;
+                    }
+                }
+                "theme_mode" => {
+                    let s = unescape_toml(val);
+                    if matches!(s.as_str(), "light" | "dark" | "system") {
+                        cfg.theme_mode = s;
                     }
                 }
                 "theme_button_color" => {
@@ -1550,6 +1563,7 @@ mod tests {
             ai_ocr_api_key: "sk-test-123".into(),
             auto_start: true,
             notify_on_startup: false,
+            theme_mode: "dark".into(),
             update_source: "github".into(),
             auto_check_update: false,
             ignored_update_version: "v0.4.0".into(),
@@ -1764,5 +1778,16 @@ mod tests {
         assert!(!old_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn theme_mode_toml_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.theme_mode, "system");
+        cfg.theme_mode = "dark".into();
+        let parsed = AppConfig::from_toml_str(&cfg.to_toml_string());
+        assert_eq!(parsed.theme_mode, "dark");
+        let invalid = AppConfig::from_toml_str("theme_mode = \"neon\"\n");
+        assert_eq!(invalid.theme_mode, "system");
     }
 }

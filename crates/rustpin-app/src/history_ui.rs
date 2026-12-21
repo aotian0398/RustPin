@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::time::Instant;
 
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 use rustpin_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
@@ -8,28 +9,28 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, RegisterClassW,
-    SetForegroundWindow, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MINMAXINFO, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, KillTimer, RegisterClassW,
+    SetForegroundWindow, SetTimer, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MINMAXINFO,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
-    draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
-    ButtonVariant, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, apply_window_theme, blit_surface_with_texts,
+    draw_modern_button, draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor,
+    ButtonStyle, ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::history::HistoryStore;
 use crate::pin;
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, ACCENT, PANEL_CANVAS_BG, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_ACTIVE,
-    TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
-};
+use crate::theme::{self, PanelTheme, ACCENT};
 
 const HISTORY_CLASS: windows::core::PCWSTR = w!("RustPin.HistoryWindow");
+const TIMER_SCROLL_ANIM: usize = 0x4301;
+const SCROLL_ANIM_TICK_MS: u32 = 10;
+const SCROLL_DAMP_SPEED: f32 = 17.5;
 
 struct ThumbImage {
     w: usize,
@@ -66,6 +67,10 @@ struct HistoryWinState {
     selected: Option<usize>,
     hovered: Option<HistoryControl>,
     scroll_y: i32,
+    scroll_pos: f32,
+    scroll_target: f32,
+    scroll_anim_active: bool,
+    scroll_last_tick: Option<Instant>,
     max_scroll: i32,
     tracking: bool,
     toast: Option<&'static str>,
@@ -92,6 +97,17 @@ pub fn refresh_if_open() {
         Some(st.hwnd)
     });
     if let Some(hwnd) = hwnd_opt {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+/// 当主题模式或系统深浅色切换时，同步刷新已打开的截图历史窗口标题栏与界面。
+pub fn refresh_theme_if_open() {
+    let hwnd_opt = HISTORY_WIN.with(|slot| slot.borrow().as_ref().map(|st| st.hwnd));
+    if let Some(hwnd) = hwnd_opt {
+        apply_window_theme(hwnd);
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -197,6 +213,7 @@ pub fn open_history_window() -> Result<(), PlatformError> {
         )?
     };
     apply_window_app_icon(hwnd);
+    apply_window_theme(hwnd);
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -218,6 +235,10 @@ pub fn open_history_window() -> Result<(), PlatformError> {
         selected: None,
         hovered: None,
         scroll_y: 0,
+        scroll_pos: 0.0,
+        scroll_target: 0.0,
+        scroll_anim_active: false,
+        scroll_last_tick: None,
         max_scroll: 0,
         tracking: false,
         toast: None,
@@ -277,6 +298,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
         st.bgra.resize(need, 0);
     }
 
+    let pal = theme::palette();
     let pt = PanelTheme::for_scale(st.scale);
     let s = pt.scale;
     let header_h = (60.0 * s).round() as i32;
@@ -292,7 +314,8 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
         2
     };
     let gap = (16.0 * s).round() as i32;
-    let card_w = ((w - pad * 2 - gap * (cols - 1)) / cols).max(160);
+    let scrollbar_reserve = (8.0 * s).round() as i32;
+    let card_w = ((w - pad * 2 - scrollbar_reserve - gap * (cols - 1)) / cols).max(160);
     let thumb_stage_h = (138.0 * s).round() as i32;
     let card_meta_h = (42.0 * s).round() as i32;
     let card_h = thumb_stage_h + card_meta_h;
@@ -300,7 +323,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.fill_rect(0, 0, w, h, PANEL_CANVAS_BG);
+        surface.fill_rect(0, 0, w, h, pal.canvas);
 
         let entries = st.store.entries();
         if entries.is_empty() {
@@ -319,7 +342,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 text: "暂无截图历史记录（按 F1 完成复制、保存或贴图后会自动归档）".into(),
                 style: TextStyle::UiBody,
                 align: TextAlign::Center,
-                color: TEXT_HINT,
+                color: pal.text_hint,
             });
             st.max_scroll = 0;
         } else {
@@ -341,7 +364,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 let card_rc = PhysicalRect::new(cx, cy, card_w as u32, card_h as u32);
                 let is_sel = st.selected == Some(i);
                 let is_hov = st.hovered == Some(HistoryControl::Card(i));
-                surface.fill_rounded_rect(card_rc, 10.0 * s, WHITE);
+                surface.fill_rounded_rect(card_rc, 10.0 * s, pal.surface);
 
                 let stage_pad = (8.0 * s).round() as i32;
                 let stage_rc = PhysicalRect::new(
@@ -350,7 +373,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                     (card_w - stage_pad * 2).max(40) as u32,
                     (thumb_stage_h - stage_pad).max(40) as u32,
                 );
-                surface.fill_rounded_rect(stage_rc, 7.0 * s, TOOLBAR_HOVER);
+                surface.fill_rounded_rect(stage_rc, 7.0 * s, pal.hover);
 
                 if let Some(Some(thumb)) = st.thumbs.get(i) {
                     let tx = stage_rc.x + (stage_rc.width as i32 - thumb.w as i32) / 2;
@@ -361,9 +384,13 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 let border_c = if is_sel {
                     ACCENT
                 } else if is_hov {
-                    Rgba::new(0x9E, 0xC2, 0xF5, 0xFF)
+                    if pal.is_dark {
+                        Rgba::new(0x4D, 0x7A, 0xB8, 0xFF)
+                    } else {
+                        Rgba::new(0x9E, 0xC2, 0xF5, 0xFF)
+                    }
                 } else {
-                    TOOLBAR_BORDER
+                    pal.border
                 };
                 surface.stroke_rounded_rect(
                     card_rc,
@@ -382,7 +409,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                     badge_w as u32,
                     badge_h as u32,
                 );
-                surface.fill_rounded_rect(badge_rc, 5.0 * s, TOOLBAR_ACTIVE);
+                surface.fill_rounded_rect(badge_rc, 5.0 * s, pal.active);
                 if meta_y >= header_h && meta_y + card_meta_h <= h - footer_h {
                     texts.push(TextRun {
                         x: badge_rc.x,
@@ -392,7 +419,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                         text: entry.kind.clone(),
                         style: TextStyle::UiCaption,
                         align: TextAlign::Center,
-                        color: ACCENT,
+                        color: pal.accent_text,
                     });
                     texts.push(TextRun {
                         x: badge_rc.right() + (8.0 * s).round() as i32,
@@ -406,7 +433,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                         text: format!("{} × {}", entry.width, entry.height),
                         style: TextStyle::UiSemibold,
                         align: TextAlign::LeftEllipsis,
-                        color: TOOLBAR_ICON,
+                        color: pal.text,
                     });
                 }
 
@@ -445,9 +472,30 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
+        // 右侧现代圆角滚动条指示（仅当列表超出可视高度时显示）
+        if st.max_scroll > 0 {
+            let sb_w = (5.5 * s).round().max(5.0) as i32;
+            let sb_x = w - sb_w - (6.0 * s).round() as i32;
+            let sb_y = header_h + (8.0 * s).round() as i32;
+            let sb_h = (h - footer_h - sb_y - (8.0 * s).round() as i32).max(32);
+            let view_h = (h - header_h - footer_h).max(1) as f32;
+            let total_h = (view_h + st.max_scroll as f32).max(view_h);
+            let thumb_h = ((view_h / total_h) * sb_h as f32)
+                .round()
+                .clamp(28.0 * s, sb_h as f32) as i32;
+            let travel = (sb_h - thumb_h).max(1);
+            let frac = (st.scroll_pos / st.max_scroll.max(1) as f32).clamp(0.0, 1.0);
+            let thumb_y = sb_y + (frac * travel as f32).round() as i32;
+            surface.fill_rounded_rect(
+                PhysicalRect::new(sb_x, thumb_y, sb_w as u32, thumb_h as u32),
+                sb_w as f32 * 0.5,
+                pal.scrollbar_thumb,
+            );
+        }
+
         // 顶栏
-        surface.fill_rect(0, 0, w, header_h, WHITE);
-        surface.fill_rect(0, header_h - 1, w, 1, TOOLBAR_BORDER);
+        surface.fill_rect(0, 0, w, header_h, pal.surface);
+        surface.fill_rect(0, header_h - 1, w, 1, pal.border);
         texts.push(TextRun {
             x: pad,
             y: 0,
@@ -456,7 +504,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             text: "截图历史".into(),
             style: TextStyle::UiTitle,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: pal.text,
         });
 
         let count_text = format!("共 {} 条", st.store.entries().len());
@@ -468,7 +516,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             cnt_w as u32,
             cnt_h as u32,
         );
-        surface.fill_rounded_rect(cnt_rc, cnt_h as f32 * 0.5, TOOLBAR_HOVER);
+        surface.fill_rounded_rect(cnt_rc, cnt_h as f32 * 0.5, pal.hover);
         texts.push(TextRun {
             x: cnt_rc.x,
             y: cnt_rc.y,
@@ -477,7 +525,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             text: count_text,
             style: TextStyle::UiCaption,
             align: TextAlign::Center,
-            color: TEXT_HINT,
+            color: pal.text_hint,
         });
 
         if let Some(toast) = st.toast {
@@ -489,7 +537,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 tw as u32,
                 th as u32,
             );
-            surface.fill_rounded_rect(tr, th as f32 * 0.5, SUCCESS_SOFT);
+            surface.fill_rounded_rect(tr, th as f32 * 0.5, pal.success_soft);
             texts.push(TextRun {
                 x: tr.x,
                 y: tr.y,
@@ -498,7 +546,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 text: format!("✓ {toast}"),
                 style: TextStyle::UiCaption,
                 align: TextAlign::Center,
-                color: SUCCESS_TEXT,
+                color: pal.success_text,
             });
         }
 
@@ -547,8 +595,8 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
 
         // 底栏
         let fy = h - footer_h;
-        surface.fill_rect(0, fy, w, footer_h, WHITE);
-        surface.fill_rect(0, fy, w, 1, TOOLBAR_BORDER);
+        surface.fill_rect(0, fy, w, footer_h, pal.surface);
+        surface.fill_rect(0, fy, w, 1, pal.border);
 
         let has_sel = st.selected.is_some_and(|i| i < st.store.entries().len());
         let info_str = if let Some(entry) = st.selected.and_then(|i| st.store.entries().get(i)) {
@@ -591,7 +639,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             text: info_str,
             style: TextStyle::UiCaption,
             align: TextAlign::LeftEllipsis,
-            color: TEXT_HINT,
+            color: pal.text_hint,
         });
 
         draw_modern_button(
@@ -762,14 +810,54 @@ unsafe extern "system" fn history_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_TIMER if wparam.0 == TIMER_SCROLL_ANIM => {
+            HISTORY_WIN.with(|slot| {
+                if let Some(st) = slot.borrow_mut().as_mut() {
+                    if st.scroll_anim_active {
+                        let now = Instant::now();
+                        let dt = st
+                            .scroll_last_tick
+                            .replace(now)
+                            .map(|prev| now.duration_since(prev).as_secs_f32())
+                            .unwrap_or(0.016);
+                        let max_f = st.max_scroll as f32;
+                        st.scroll_target = st.scroll_target.clamp(0.0, max_f);
+                        let diff = st.scroll_target - st.scroll_pos;
+                        if diff.abs() <= 0.35 {
+                            st.scroll_pos = st.scroll_target;
+                            st.scroll_y = st.scroll_pos.round() as i32;
+                            st.scroll_anim_active = false;
+                            st.scroll_last_tick = None;
+                            let _ = KillTimer(hwnd, TIMER_SCROLL_ANIM);
+                        } else {
+                            st.scroll_pos += diff * theme::damp_factor(SCROLL_DAMP_SPEED, dt);
+                            st.scroll_pos = st.scroll_pos.clamp(0.0, max_f);
+                            st.scroll_y = st.scroll_pos.round() as i32;
+                        }
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_SCROLL_ANIM);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
             HISTORY_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    let step = (56.0 * st.scale).round() as i32;
-                    let next = (st.scroll_y - delta.signum() * step).clamp(0, st.max_scroll);
-                    if next != st.scroll_y {
-                        st.scroll_y = next;
+                    let wheel_px = (delta as f32 / 120.0) * 108.0 * st.scale;
+                    let max_f = st.max_scroll as f32;
+                    let next_target = (st.scroll_target - wheel_px).clamp(0.0, max_f);
+                    if (next_target - st.scroll_pos).abs() > 0.35
+                        || (next_target - st.scroll_target).abs() > 0.01
+                    {
+                        st.scroll_target = next_target;
+                        if !st.scroll_anim_active {
+                            st.scroll_anim_active = true;
+                            st.scroll_last_tick = Some(Instant::now());
+                            let _ = SetTimer(hwnd, TIMER_SCROLL_ANIM, SCROLL_ANIM_TICK_MS, None);
+                        }
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -875,6 +963,7 @@ unsafe extern "system" fn history_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_SCROLL_ANIM);
             HISTORY_WIN.with(|slot| {
                 slot.borrow_mut().take();
             });

@@ -51,8 +51,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WM_COMMAND, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMECHANGE, WM_TIMER, WM_USER, WNDCLASSW,
+    SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_USER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -303,7 +303,13 @@ impl AppController {
             &next.pin_double_click,
             next.pin_default_topmost,
         );
+        let theme_changed = theme::apply_theme_mode(&next.theme_mode);
         self.config = next;
+        if theme_changed {
+            history_ui::refresh_theme_if_open();
+            translate_ui::refresh_theme_if_open();
+            settings_ui::refresh_theme_if_open();
+        }
         if update_source_changed {
             self.config.update_etag.clear();
             updater::set_cached_available_update(None);
@@ -716,6 +722,7 @@ fn run_app() -> Result<(), PlatformError> {
     };
 
     let config = AppConfig::load();
+    theme::apply_theme_mode(&config.theme_mode);
     pin::apply_pin_preferences(
         &config.pin_card_style,
         &config.pin_double_click,
@@ -994,6 +1001,15 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            let mode = controller.borrow().config.theme_mode.clone();
+            if theme::apply_theme_mode(&mode) {
+                history_ui::refresh_theme_if_open();
+                translate_ui::refresh_theme_if_open();
+                settings_ui::refresh_theme_if_open();
+            }
+            LRESULT(0)
+        }
         WM_TIMECHANGE | WM_POWERBROADCAST => {
             if (msg == WM_TIMECHANGE || matches!(wparam.0, 7 | 18))
                 && controller.borrow().config.auto_check_update
@@ -1024,7 +1040,7 @@ unsafe extern "system" fn controller_wnd_proc(
         }
         WM_TRAY_ICON => {
             match lparam.0 as u32 {
-                WM_LBUTTONDBLCLK => controller.borrow_mut().start_capture(),
+                WM_LBUTTONUP => controller.borrow_mut().start_capture(),
                 WM_RBUTTONUP => {
                     let (capture_summary, active, colors, available_tag) = {
                         let c = controller.borrow();
